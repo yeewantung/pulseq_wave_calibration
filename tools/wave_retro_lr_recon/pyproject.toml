@@ -1,7 +1,7 @@
 [project]
 name = "wave-retro-lr-recon"
 version = "0.3.0"
-description = "Measured Wave-MPRAGE and multi-echo GRE BART preparation and retrospective PE cropping"
+description = "Measured Wave-MPRAGE and multi-echo GRE BART preparation, Wave-TSE retrospective reconstruction, and retrospective PE cropping"
 requires-python = ">=3.11,<3.14"
 dependencies = []
 
@@ -13,6 +13,7 @@ recon = [
     "numpy>=1.26,<3",
     "pymapvbvd>=0.6.1",
     "pypulseq>=1.4.2",
+    "PyWavelets>=1.4",
     "scipy>=1.11",
     "sigpy>=0.1.27",
     "torch>=2.2"

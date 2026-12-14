@@ -1,4 +1,4 @@
-Initialize the pinned Wave-MPRAGE and Wave-GRE dependencies after cloning:
+Initialize the pinned Wave-MPRAGE, Wave-GRE, and Wave-TSE dependencies after cloning:
 
 ```bash
 git submodule sync --recursive

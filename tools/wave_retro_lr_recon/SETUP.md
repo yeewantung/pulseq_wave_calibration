@@ -7,6 +7,11 @@ This tool uses two independent runtime layers:
 2. a BART executable for CPU reconstruction, optionally built with CUDA for
    reconstructions explicitly requested with `-g`.
 
+The Wave-TSE workflow is the exception: it runs entirely in the Python layer
+(PyTorch and SigPy) and needs no BART. Its `-g` flag selects PyTorch CUDA, and
+its optional GPU ESPIRiT (`--csm-device INDEX`) needs the CuPy wheel that
+matches the CUDA driver, for example `python -m pip install cupy-cuda12x`.
+
 Installing CUDA-enabled PyTorch or CuPy in Python does not make BART
 GPU-enabled. Conversely, a CUDA-enabled BART build does not install the Python
 dependencies. Prepare and validate both layers before using the sample scripts.
@@ -40,8 +45,9 @@ and resamples the shared field in physical space.
 
 ## Obtain the source and submodules
 
-From the parent repository root, initialize the pinned Wave-MPRAGE and
-Wave-GRE dependencies, including their nested sequence-safety dependency:
+From the parent repository root, initialize the pinned Wave-MPRAGE,
+Wave-GRE, and Wave-TSE dependencies, including their nested sequence-safety
+dependency:
 
 ```bash
 git submodule sync --recursive
@@ -52,7 +58,9 @@ cd tools/wave_retro_lr_recon
 The MPRAGE adapter imports focused helpers from `external/wave-mprage`. The
 measured single- or multi-echo GRE adapter imports the independently versioned calibration,
 TWIX, coil-compression, trajectory, and NIfTI helpers from the pinned
-`external/wave-gre-flow-comp` implementation.
+`external/wave-gre-flow-comp` implementation. The Wave-TSE launchers run the
+command line of the pinned `external/wave-tse` implementation, and the
+retrospective TSE adapter imports its calibration and group solver.
 Separately installed packages or unrelated sibling checkouts are not
 substitutes for these pinned sources. The tracked submodule URLs use public
 HTTPS so read-only users do not need GitHub SSH keys.
@@ -208,6 +216,7 @@ import nibabel
 import numpy
 import pymapvbvd
 import pypulseq
+import pywt
 import scipy
 import sigpy
 import torch
@@ -281,7 +290,13 @@ scripts/sample_mprage_normal_recon.sh --help
 scripts/sample_mprage_retro_lr_recon.sh --help
 scripts/sample_mprage_rovir_recon.sh --help
 scripts/sample_mprage_nifti_collection.sh --help
+scripts/sample_tse_normal_recon.sh --help
+scripts/sample_tse_retro_lr_recon.sh --help
+scripts/sample_tse_nifti_collection.sh --help
 ```
+
+The TSE commands default to 20 virtual coils and write below
+`OUTPUT_ROOT/vcc20`; they have no reconstruction-profile flags.
 
 `sample_mprage_rovir_recon.sh` requires accepted prepared MPRAGE inputs and the
 case-matched PSF, but not a completed standard CSM, FISTA reconstruction, or

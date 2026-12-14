@@ -9,6 +9,11 @@ same three stages:
 2. retrospective R3x2, low-resolution, and native R3x3 reconstruction; and
 3. a separate NIfTI collection step.
 
+A transverse 2D SMS Wave-TSE workflow follows the same three stages (normal
+MB2 x R1, retrospective R2/R3/R4, NIfTI collection).
+It uses the PyTorch/SigPy reconstruction of the pinned `external/wave-tse`
+submodule instead of BART; see the [TSE workflow](#tse-workflow).
+
 New MPRAGE and GRE preparations read TWIX IMAGE data one PAR partition and
 one echo at a time, applying the existing coil basis immediately. Enabled
 noise prewhitening is included in that same transform. Standard preparation
@@ -48,7 +53,8 @@ to launch and record isolated ecalib/Wave commands; it is not enabled by default
 
 The sections below describe the fully validated MPRAGE workflow first. The GRE
 section then summarizes the corresponding three stages and highlights only the
-differences.
+differences. The TSE section does the same for the SMS turbo spin echo
+workflow, which shares the stages and the output layout but not BART.
 
 ## Supported variants and defaults
 
@@ -65,6 +71,13 @@ explicitly requested and remains disabled by default. GRE supports the same
 count-specific standard reconstruction profiles but intentionally excludes
 ROVir and N4. The single `OUTPUT_ROOT/nifti_collection/` keeps complete `vccN`
 and MPRAGE ROVir variants additive.
+
+Wave-TSE has its own defaults: 20 virtual coils, ESPIRiT crop 0.8 and
+lambda-0 CG-SENSE below `OUTPUT_ROOT/vcc20/{normal,retro}`. It has no
+reconstruction profiles: every completed solution of the pinned implementation
+is one collection branch named by its file tag (`lambda0_crop0p8` by default).
+ROVir, N4, the prewhitening switch, custom CSM and the metal mode do not apply
+to TSE; noise whitening is always part of the pinned TSE calibration.
 
 MPRAGE standard-PCA and ROVir normal/retro also accept an explicitly bound
 `--custom-csm MANIFEST.json`, with isolated fingerprinted outputs and no
@@ -675,12 +688,220 @@ GRE code and unit contracts are complete, but GRE output should not be
 described as real-data validated until every echo and requested branch has
 been visually reviewed.
 
+## TSE workflow
+
+Wave-TSE mirrors the same normal, retrospective, and collection stages. The
+main differences are the reconstruction engine, the SMS slice groups, a
+default batch without a low-resolution case (a PE-only one is optional), and
+the absence of BART, reconstruction profiles, and head masking.
+
+The reconstruction is the PyTorch/SigPy implementation of the pinned read-only
+`external/wave-tse` submodule. Its command line audits the TWIX file against
+the sequence, whitens and compresses the coils, estimates ESPIRiT maps from the
+appended 3D FLASH ACS block, fits the Wave PSF from the appended projection
+readouts, and solves every SMS slice group by lambda-0 CG-SENSE through the
+Wave operator. The normal launcher calls that command line unchanged. The
+retrospective adapter reuses its calibration and its group solver; it replaces
+only the step that loads the measured k-space of one slice group. The method
+itself is documented in `external/wave-tse/docs/reconstruction.md`.
+
+Supported input is a transverse 2D TSE scan of the wave-tse generators whose
+calibration is appended to the TSE (`..._cal_<scanner>.seq`): MB2 with blipped
+CAIPI or single band, with or without Wave. The generator's `*_PEorder.mat`
+sidecar must lie beside the sequence, in its `metadata/` folder, or one level
+up; otherwise pass `--tse-peorder`. A separate mixed calibration scan is not
+supported by this workflow. The reference protocol is `440 x 440 x 50` at
+`0.5 x 0.5 x 3 mm` with MB2 x R1; any matrix of the same sequence family is
+accepted.
+
+The normal and retrospective launchers default to 20 virtual coils
+(`--virtual-coils N`) and `--espirit-crop 0.8`. The calibration always stores uncropped unit-RSS maps;
+the crop zeroes them where the largest ESPIRiT eigenvalue is not above the
+value, which keeps an accelerated solve from amplifying noise outside the
+object. Results carry the crop in their file tag (`lambda0_crop0p8`;
+`--espirit-crop 0` gives `lambda0`), and several tags may share one folder.
+Everything runs on the CPU by default. `-g` runs the solver on CUDA through
+PyTorch, `--csm-device INDEX` runs ESPIRiT on that GPU (needs CuPy), and
+`--csm-workers N` runs CPU ESPIRiT in N processes.
+
+```text
+OUTPUT_ROOT/vcc20/
+├── normal/                      # output folder of the pinned command line
+│   ├── calibration/             # coil basis, 3D-ACS coil maps, Wave PSF fit
+│   ├── arrays/ cache/ figures/ logs/ reports/
+│   └── nifti/lambda0_crop0p8_{magnitude,phase}.nii.gz
+└── retro/<case>/
+    ├── calibration/             # optional low-resolution case only: maps on its PE grid
+    ├── arrays/ cache/ figures/ logs/ reports/
+    └── nifti/lambda0_crop0p8_{magnitude,phase}.nii.gz
+```
+
+### 1. Normal reconstruction
+
+```bash
+scripts/sample_tse_normal_recon.sh \
+    /path/to/measured_wave_tse.dat \
+    /path/to/output_root \
+    /path/to/matching_wave_tse_cal.seq \
+    -g
+```
+
+Omit `-g` for the CPU. The scan is reconstructed at its measured resolution
+and prospective acceleration, for the reference protocol MB2 x R1 at
+`0.5 x 0.5 x 3 mm`, into `OUTPUT_ROOT/vcc20/normal`. The folder is the pinned
+output format: magnitude and phase NIfTI in scanner geometry, the complex
+volume, per-group checkpoints and reports, and an all-slice montage.
+
+A rerun with the same inputs and settings resumes from the saved checkpoints.
+The pinned provenance check rejects other inputs or other folder-wide
+settings (`--max-iterations`, `--tolerance`, `--psf-fit-range`,
+`--psf-low-amplitude-c-fallback`) in an existing folder instead of mixing
+results. Options after `--` are passed unchanged to the pinned command line,
+for example `-- --l1-threshold-multiple 0.5` for the additional L1-wavelet
+solution or `-- --fat-psf-region head` for the water/fat two-PSF solution;
+each adds its own tagged result to the same folder. Options that the launcher
+sets itself cannot follow `--`. A normal folder created with
+`--allow-missing-final-adcs` cannot serve retrospective cases.
+
+### 2. Retrospective R2, R3, and R4 reconstruction
+
+Use the same three inputs and output root, and repeat any non-default
+`--virtual-coils`, `--espirit-crop`, PSF-fit, or solver option of the normal
+reconstruction:
+
+```bash
+scripts/sample_tse_retro_lr_recon.sh \
+    /path/to/measured_wave_tse.dat \
+    /path/to/output_root \
+    /path/to/matching_wave_tse_cal.seq \
+    -g
+```
+
+The measured scan must be fully sampled along PE (Ry 1, no missing ADCs). The
+launcher first runs the pinned audit and calibration stage into
+`vccN/normal`, reusing completed products, so it works before or after the
+normal reconstruction. It then reconstructs one case per process. For the
+reference MB2 x R1 protocol the cases are:
+
+| Case | Matrix | Construction |
+| --- | --- | --- |
+| `native_mb2xr2` | `440 x 440 x 50` | every second measured PE line |
+| `native_mb2xr3` | `440 x 440 x 50` | every third measured PE line |
+| `native_mb2xr4` | `440 x 440 x 50` | every fourth measured PE line |
+
+`--case GRID:R` (repeatable, `native:R` or `lin-low-resolution:R`) replaces
+this default batch; any `R` of at least 2 is accepted, for example
+`--case native:5`. Single-band scans use the same cases with `mb1` in their
+names.
+
+A PE-low-resolution case is not part of the default batch (its entry is
+commented out in the launcher and in `TSE_RETRO_CASE_SPECS`). It still runs
+on request: `--case lin-low-resolution:2` gives `lr_pe_1mm_mb2xr2`
+(`440 x 220 x 50`: the centered 220 PE lines, then every second line), and
+`--lr-pe-resolution-mm VALUE` sets the requested PE voxel size (default
+1 mm). The low-resolution PE matrix is the size nearest to `FOV / VALUE` that
+is divisible by four, the FOV is unchanged, and the case name states the
+requested value.
+
+All retrospective k-space consists of measured lines: lines are dropped,
+never interpolated or forward simulated, and the ACS data are not added to
+the image data. Every lattice keeps the ky = 0 line, as the prospective
+generators do. Noise whitening, coil basis, slice mapping, and the calibrated
+Wave PSF coefficients are those of the normal calibration; the PSF is
+evaluated directly on the PE grid of the case. Native-grid cases use the
+normal coil maps. The maps of an optional low-resolution case are estimated
+by the pinned 3D-ACS ESPIRiT on the low-resolution PE grid from the same ACS
+data. The solver and its settings are those of the normal reconstruction, and
+retrospective cases are lambda-0 only. A low-resolution NIfTI is registered
+to the normal one: both describe the same voxel positions, with a larger PE
+voxel.
+
+`reports/retro_case.json` of every case records the case definition, the
+retained LIN indices and mask hash, the hashes of the normal calibration it
+used, the export geometry, and the slice-phase pattern of its retained lines.
+A rerun resumes from saved checkpoints; other inputs or settings are rejected.
+
+Two properties of a retrospective TSE case differ from a prospective scan of
+the same acceleration and must be considered when the images are interpreted:
+
+- **CAIPI.** The retained lines keep their measured slice phases. An MB2 x R1
+  scan alternates the inter-band phase by pi from line to line (a shift of
+  FOV/2), whereas a prospective scan shifts by FOV/(2R). Keeping every second
+  or fourth line leaves a constant inter-band phase, so `native_mb2xr2` and
+  `native_mb2xr4` (and an optional low-resolution R2 case) are SMS
+  acquisitions without an in-plane shift and are expected to show more noise
+  amplification than their prospective counterparts. Keeping every third line
+  keeps the pi step, which equals the FOV/6 shift of a prospective R3 scan.
+  In general a per-line step `theta` of the measured scan leaves the step
+  `R * theta` modulo `2 pi` between retained lines. The measured pattern of
+  each case is stored under `inter_band_phase`.
+- **Echo train.** The retained lines keep the echo assignment and timing of
+  the measured Ry 1 echo trains; scan time, T2 filtering, and motion
+  sensitivity are those of the measured scan.
+
+### 3. NIfTI collection
+
+TSE needs no head mask. Collect magnitude and wrapped-phase NIfTIs from the
+same output root:
+
+```bash
+scripts/sample_tse_nifti_collection.sh \
+    /path/to/output_root \
+    --require-retro
+```
+
+Omit `--require-retro` to collect the normal outputs plus any complete
+retrospective cases already present. With it, native-grid R2, R3, and R4
+must be complete in every `vccN` tree, and every started retrospective case
+(including an optional low-resolution one) must hold a completed
+reconstruction. The normal reconstruction is always required.
+
+Every completed solution of a case folder (`reports/<tag>_completed.json`) is
+one branch. Before copying, the builder checks that the completion record,
+the NIfTI geometry report, and both NIfTIs agree in shape, voxel size, and
+affine, that the saved complex volume still has its recorded hash when it is
+kept, that every retrospective case was made from the inputs and the coil
+basis of the normal folder beside it, and that every retrospective export is
+registered to the normal one.
+
+The collection is written to `OUTPUT_ROOT/nifti_collection`. NIfTIs are
+copied byte-for-byte as
+`sub-<case>_acq-<wave|cartesian>_part-<mag|phase>_WaveTSE<Tag>.nii.gz`,
+for example
+`sub-native_mb2xr3_acq-wave_part-mag_WaveTSELambda0Crop0p8.nii.gz`. The pinned
+export writes no sidecars, so the builder writes one JSON sidecar per NIfTI
+with the case, branch, geometry, acceleration, timing, and source hashes. All
+files are recorded by SHA-256 in a per-tree and a top-level `manifest.json`.
+An existing collection is refreshed only when its builder and all owned-file
+hashes match. Refreshing is an atomic source sync: newly completed cases and
+branches are added, while a previously collected group that is no longer
+discoverable causes a hard failure rather than silent removal. It creates no
+mask, masked derivative, or copy of the quantitative complex `.npy` arrays.
+
+```text
+OUTPUT_ROOT/nifti_collection/
+├── vccN/
+│   ├── original_nifti/<branch>/
+│   │   ├── normal/
+│   │   └── retro/<case>/
+│   └── manifest.json
+└── manifest.json
+```
+
+TSE code and unit contracts are complete. The normal launcher reproduces the
+pinned command line exactly, and the retrospective path has been run on
+measured single-band in-vivo and MB2 Wave phantom Ry 1 scans. Retrospective
+MB2 output of an in-vivo scan should not be described as real-data validated
+until its images have been visually reviewed.
+
 ## Environment
 
 Follow [`SETUP.md`](SETUP.md) for the recommended standard-venv installation,
 continued-work reactivation, optional uv usage, CPU-only or CUDA-enabled BART
 compilation, and runtime validation. The sample scripts resolve `python` and
 `bart` from `PATH`; complete that setup before running the commands above.
+The TSE scripts need only the Python layer and the initialized
+`external/wave-tse` submodule; they never call BART.
 
 On `macha`, activate `cuda133py312-macha` and select the compatible BART build:
 
@@ -708,6 +929,11 @@ source ~/cluster/bart/bart_startup.sh
   and physical-grid mask mapping;
 - `wave_retro_lr/gre_nifti_collection.py`: strict byte-identical GRE magnitude
   and phase collection with no masking or quantitative-complex duplication;
+- `wave_retro_lr/tse.py`: measured Wave-TSE retrospective cases around the
+  pinned wave-tse group solver: case planning, retained-line loading,
+  low-resolution calibration grid, registered export, and case provenance;
+- `wave_retro_lr/tse_nifti_collection.py`: byte-identical Wave-TSE magnitude
+  and phase collection with generated sidecars and no masking;
 - `wave_retro_lr/collection_archive.py`: explicit mask-product pruning and
   hash-bound source-NIfTI archival after collection finalization;
 - `wave_retro_lr/core.py`: geometry, grids, FFT, masks, and compatibility

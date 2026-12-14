@@ -4,3 +4,6 @@
 [submodule "external/wave-gre-flow-comp"]
 	path = external/wave-gre-flow-comp
 	url = https://github.com/HarmonizedMRI/wave-gre-flow-comp.git
+[submodule "external/wave-tse"]
+	path = external/wave-tse
+	url = https://github.com/HarmonizedMRI/wave-tse.git
