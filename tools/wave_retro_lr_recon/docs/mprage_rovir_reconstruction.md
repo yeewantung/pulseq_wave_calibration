@@ -61,19 +61,28 @@ configuration file.
 ROVir writes only below `normal/rovir/` and leaves the standard normal branch
 unchanged.
 
-ROVir keeps noise prewhitening off by default, unlike standard MPRAGE PCA
-preparation (see [MPRAGE noise-prewhitening default](mprage_noise_prewhitening_default.md)),
-and keeps its virtual-coil transform independent. Pass `--noise-prewhitening`
-to explicitly enable the experimental path; this is required to bind a
-standard `vccN` source prepared with the prewhitened default. If its bound standard source
+ROVir prewhitens by default, like standard MPRAGE PCA preparation (see
+[MPRAGE noise-prewhitening default](mprage_noise_prewhitening_default.md)),
+and keeps its virtual-coil transform independent. If its bound standard source
 records an applied whitening matrix, ROVir hash-validates and applies that
 exact physical-coil transform to both ACS and image data before the ROVir
 projection. A ROVir-only source anchor estimates and records the same contract
-itself. Missing noise data are an explicit no-op fallback. The legacy
-`-no-noise-prewhitening` spelling and `--no-noise-prewhitening` remain accepted
-explicit opt-outs on `inspect` and `run`. A default invocation may reuse a complete historical
-unwhitened source, but records it as legacy and never reinterprets or relabels
-it as whitened.
+itself. Missing noise data are an explicit no-op fallback. Pass
+`--no-noise-prewhitening` (the legacy `-no-noise-prewhitening` spelling is also
+accepted) on `inspect` and `run` to bind a standard `vccN` source prepared
+without whitening; a default invocation refuses such a source. A default
+invocation may still reuse a complete historical unwhitened source that
+predates the whitening record, but records it as legacy and never reinterprets
+or relabels it as whitened.
+
+The default was validated on one in-vivo R3x1 dataset with the same null boxes
+and Ncc=24, comparing prewhitened and unwhitened ROVir. Prewhitening raised
+brain SNR by 2-3%, added no aliasing, and reduced the retrospective
+undersampling penalty by 6-8%. Residual neck and face signal was 23-33% higher
+than unwhitened ROVir but still 3-5 times lower than the standard
+reconstruction. Whitening also changes the smooth intensity shading (about
+0.9 times at the centre and 1.1-1.2 times at the periphery), which
+`--n4-bias-correction` removes.
 
 N4 is independent of the ROVir transform and remains disabled by default.
 Supplying `--n4-bias-correction` to `run` creates magnitude-only derivatives
@@ -186,9 +195,10 @@ After the explicit ROI selection, the command automatically:
 - reuses the accepted PSF without recalibration;
 - estimates a CSM in the ROVir coil basis;
 - reconstructs the mandatory FISTA lambda-zero control;
-- for R3x1 source data, reconstructs Wavelet `lambda=3.5e-2`, explicitly
-  labeled as reused from the standard-coil selection rather than
-  ROVir-optimized;
+- for R3x1 source data, reconstructs Wavelet `lambda=4e-2` when the bound
+  source is prewhitened (the prewhitened standard VCC24 native-R3x1 optimum)
+  or `lambda=3.5e-2` for an unwhitened source, explicitly labeled as reused
+  from the standard-coil selection rather than ROVir-optimized;
 - exports magnitude and phase NIfTIs; and
 - writes shared-window standard-versus-ROVir QC.
 
@@ -197,7 +207,11 @@ FISTA-r0. Rerunning the exact `run` command validates and reuses completed ROI,
 ROVir, ecalib, FISTA, Wavelet, and NIfTI stages and continues only the missing
 stage. Its separate branch manifest leaves the canonical ROVir contract hash
 unchanged. R1 normal ROVir remains FISTA-r0-only because no R1 Wavelet value
-was selected.
+was selected. The Wavelet lambda is read from the bound source's whitening
+record, so a completed unwhitened tree resumes at `3.5e-2`. A prewhitened tree
+whose Wavelet branch was written at `3.5e-2` before the `4e-2` default is
+refused on rerun with a command mismatch; keep it as is, or rerun in a new,
+confirmed output root.
 
 The completed canonical contract is:
 
@@ -254,7 +268,8 @@ transferred Wavelet comparisons or `--wavelet-only` to request those
 comparisons alone. The profile flags are mutually exclusive. LR-X and LR-XY
 remain implementation-compatible but are prepared only with
 `--include-legacy-lr`; that option does not remove or relabel existing cases.
-Transferred Wavelet lambdas remain labeled as reused, not ROVir-optimized.
+Transferred Wavelet lambdas remain labeled as reused, not ROVir-optimized,
+and are unchanged for prewhitened sources.
 
 Each case is resolved directly from the canonical normal FOV and matrix. Its
 sampling mask is a pure Cartesian image lattice with exact count and logical

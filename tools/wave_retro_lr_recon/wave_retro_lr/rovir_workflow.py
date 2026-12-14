@@ -45,7 +45,47 @@ from .rovir_source import (
 from .standard import STANDARD_VARIANT_PATTERN
 
 CANONICAL_ROVIR_MANIFEST = Path("normal") / "rovir" / "manifest.json"
-NORMAL_ROVIR_WAVELET_LAMBDA = 0.035
+# The public ROVir launcher prewhitens by default. The library keyword default
+# stays False, like the standard MPRAGE preparation, so only the launcher and
+# its workflow CLI opt in.
+ROVIR_NOISE_PREWHITENING_DEFAULT = True
+# Normal R3x1 ROVir Wavelet lambda follows the whitening state of the bound
+# source. The unwhitened value is the historical standard-coil transfer; the
+# prewhitened value is the prewhitened standard VCC24 R3x1 optimum, checked on
+# one prewhitened ROVir dataset. Both strings appear verbatim in BART commands.
+NORMAL_ROVIR_WAVELET_LAMBDA_UNWHITENED = "3.5e-2"
+NORMAL_ROVIR_WAVELET_LAMBDA_PREWHITENED = "4e-2"
+NORMAL_ROVIR_WAVELET_LAMBDA = float(NORMAL_ROVIR_WAVELET_LAMBDA_UNWHITENED)
+
+
+def normal_rovir_wavelet_lambda(source_manifest: Mapping[str, Any]) -> tuple[str, bool]:
+    """Select the normal R3x1 ROVir Wavelet lambda for a bound source.
+
+    Args:
+        source_manifest: Prepared normal source manifest bound to ROVir.
+
+    Returns:
+        Tuple ``(lambda_text, prewhitening_applied)``. ``lambda_text`` is the
+        exact BART ``-r`` token: ``4e-2`` when the source recorded applied
+        noise prewhitening, otherwise ``3.5e-2``. A historical manifest without
+        a ``noise_prewhitening`` record counts as unwhitened.
+
+    Raises:
+        ValueError: If the ``noise_prewhitening`` record exists but is
+            malformed or lacks a boolean ``applied`` flag.
+    """
+
+    if "noise_prewhitening" not in source_manifest:
+        return NORMAL_ROVIR_WAVELET_LAMBDA_UNWHITENED, False
+    record = source_manifest.get("noise_prewhitening")
+    applied = record.get("applied") if isinstance(record, Mapping) else None
+    if not isinstance(applied, bool):
+        raise ValueError(
+            "Normal ROVir source manifest has a malformed noise_prewhitening record."
+        )
+    if applied:
+        return NORMAL_ROVIR_WAVELET_LAMBDA_PREWHITENED, True
+    return NORMAL_ROVIR_WAVELET_LAMBDA_UNWHITENED, False
 
 
 def prepare_normal_rovir_invocation(
@@ -339,7 +379,9 @@ def normal_rovir_wavelet_context(output_root: str | Path) -> dict[str, Any]:
             canonical normal ROVir branch.
 
     Returns:
-        Validated paths and provenance for the fixed selected Wavelet run.
+        Validated paths and provenance for the selected Wavelet run, including
+        ``wavelet_lambda`` (float), ``wavelet_lambda_text`` (the exact BART
+        ``-r`` token), and ``noise_prewhitening_applied`` of the bound source.
 
     Raises:
         FileNotFoundError: If a required manifest or artifact is absent.
@@ -395,6 +437,10 @@ def normal_rovir_wavelet_context(output_root: str | Path) -> dict[str, Any]:
         rovir_root / "bart_output" / "ecalib_command.txt",
         "normal ROVir ecalib command",
     )
+    # The contract already pinned this source manifest by hash above.
+    lambda_text, prewhitening_applied = normal_rovir_wavelet_lambda(
+        _read_json(context["normal_manifest"])
+    )
     return {
         **context,
         "normal_rovir_contract": str(contract_path),
@@ -402,7 +448,9 @@ def normal_rovir_wavelet_context(output_root: str | Path) -> dict[str, Any]:
         "bart_inputs": str(inputs),
         "coil_sens": str(coil_sens),
         "virtual_coils": int(contract["coil_processing"]["virtual_coils"]),
-        "wavelet_lambda": NORMAL_ROVIR_WAVELET_LAMBDA,
+        "wavelet_lambda": float(lambda_text),
+        "wavelet_lambda_text": lambda_text,
+        "noise_prewhitening_applied": prewhitening_applied,
     }
 
 
@@ -440,7 +488,7 @@ def finalize_normal_rovir_wavelet(output_root: str | Path) -> dict[str, Any]:
         "-w",
         "-f",
         "-r",
-        "3.5e-2",
+        context["wavelet_lambda_text"],
         "-i",
         "100",
         "-t",
@@ -464,7 +512,7 @@ def finalize_normal_rovir_wavelet(output_root: str | Path) -> dict[str, Any]:
         raise ValueError("ROVir Wavelet command lambda is not numeric.") from exc
     if not math.isclose(
         recorded_lambda,
-        NORMAL_ROVIR_WAVELET_LAMBDA,
+        context["wavelet_lambda"],
         rel_tol=0.0,
         abs_tol=1e-12,
     ):
@@ -476,17 +524,26 @@ def finalize_normal_rovir_wavelet(output_root: str | Path) -> dict[str, Any]:
     magnitude_sidecar = _nifti_sidecar(magnitude)
     phase_sidecar = _nifti_sidecar(phase)
     contract_path = Path(context["normal_rovir_contract"])
+    selected_regularization: dict[str, Any] = {
+        "method": "wavelet",
+        "lambda": context["wavelet_lambda"],
+        "reused_from_standard_coil_experiment": True,
+        "optimized_for_rovir": False,
+    }
+    if context["noise_prewhitening_applied"]:
+        # Unwhitened manifests keep their historical keys so that completed
+        # trees stay resumable; only prewhitened ones record the lambda basis.
+        selected_regularization["noise_prewhitening_applied"] = True
+        selected_regularization["lambda_basis"] = (
+            "prewhitened standard MPRAGE native R3x1 VCC24 optimum "
+            "(recorrupted-split sweep), checked on one prewhitened ROVir dataset"
+        )
     manifest = {
         "format_version": 1,
         "status": "mprage_normal_rovir_wavelet_complete",
         "completed_at_utc": datetime.now(timezone.utc).isoformat(),
         "source_normal_rovir_contract": _file_record(contract_path),
-        "selected_regularization": {
-            "method": "wavelet",
-            "lambda": NORMAL_ROVIR_WAVELET_LAMBDA,
-            "reused_from_standard_coil_experiment": True,
-            "optimized_for_rovir": False,
-        },
+        "selected_regularization": selected_regularization,
         "artifacts": {
             "command_record": _file_record(command_record),
             "image": cfl_record(image_base),

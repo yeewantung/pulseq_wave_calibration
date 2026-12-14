@@ -26,6 +26,10 @@ from .reconstruction_state import _request_contract
 from .retrospective import resample_sensitivity_maps
 from .metal_export import LEGACY_PIPELINE_SHA256, finish_export, legacy_export_request
 
+# Normal metal Wavelet lambda on a prewhitened VCC24 source: the prewhitened
+# standard native-R3x1 VCC24 optimum, used here as for the standard branch.
+METAL_PREWHITENED_VCC24_LAMBDA = .04
+
 
 def validate_options(args) -> None:
     """Reject incompatible launcher options before reading data or creating outputs."""
@@ -187,10 +191,52 @@ def prepare_case_maps(root: Path, case: str, prepared_path: Path, native: dict) 
         return result
 
 
-def branch_settings(mode: str, profile: str | None, count: int, override: float | None) -> list[tuple]:
-    """Return the existing default case/profile/lambda policy with explicitly unvalidated metal labels."""
+def source_prewhitening_applied(normal_manifest: Path) -> bool:
+    """Return whether the prepared normal source recorded applied noise prewhitening.
+
+    Args:
+        normal_manifest: Prepared ``vccN/normal/bart_inputs/manifest.json``.
+
+    Returns:
+        The recorded ``noise_prewhitening.applied`` flag; ``False`` for a
+        historical manifest without the record.
+
+    Raises:
+        ValueError: If the record exists but lacks a boolean ``applied`` flag.
+    """
+    manifest = read_json(normal_manifest)
+    if "noise_prewhitening" not in manifest:
+        return False
+    record = manifest["noise_prewhitening"]
+    applied = record.get("applied") if isinstance(record, dict) else None
+    if not isinstance(applied, bool):
+        raise ValueError("Normal source manifest has a malformed noise_prewhitening record")
+    return applied
+
+
+def branch_settings(mode: str, profile: str | None, count: int, override: float | None,
+                    prewhitening_applied: bool = False) -> list[tuple]:
+    """Return the default case/profile/lambda policy with explicitly unvalidated metal labels.
+
+    Args:
+        mode: ``normal``, ``retro`` or ``r3x3``.
+        profile: Explicit reconstruction profile, or ``None`` for the mode default.
+        count: Virtual-coil count of the source variant.
+        override: Explicit normal Wavelet lambda, or ``None`` for the default.
+        prewhitening_applied: Whether the bound normal source was prewhitened.
+            The normal default then follows the standard branch: ``0.04`` for
+            VCC24, otherwise the transferred ``0.035``. Unwhitened sources keep
+            ``0.03`` for VCC24 and ``0.035`` otherwise. Retro values are unchanged.
+
+    Returns:
+        ``(case, branch, method, lambda, profile)`` tuples in execution order.
+    """
     profile = profile or ("wavelet-only" if mode == "normal" else "fista-only")
-    cases = {"normal": [("normal", override if override is not None else (.03 if count == 24 else .035))],
+    if count == 24:
+        normal_default = METAL_PREWHITENED_VCC24_LAMBDA if prewhitening_applied else .03
+    else:
+        normal_default = .035
+    cases = {"normal": [("normal", override if override is not None else normal_default)],
              "retro": [("native_r3x2", .035), ("lr_y_1p5mm_r3x2", .025), ("native_r3x3", .045)],
              "r3x3": [("native_r3x3", .045)]}[mode]
     result = []
@@ -362,7 +408,8 @@ def _run_validated_pipeline(args, root: Path, destination: Path, settings: dict,
     native = run_metal_workflow(settings["source_manifest"], settings["reference_nifti"],
                                destination/"shared_csm", MetalCSMParameters.from_dict(settings["parameters"]),
                                enabled=True, prepare_only=True, threads=args.cpu_threads)
-    for case, branch, method, value, profile in branch_settings(args.mode, args.profile, args.virtual_coils, args.r3_lambda):
+    for case, branch, method, value, profile in branch_settings(args.mode, args.profile, args.virtual_coils, args.r3_lambda,
+                                                                source_prewhitening_applied(normal)):
         prepared = normal if case == "normal" else root/f"vcc{args.virtual_coils}/retro/{case}/bart_inputs/manifest.json"
         maps = prepare_case_maps(destination, case, prepared, native)
         run_branch(destination, case, branch, method, value, profile, prepared, native, maps, settings, args)

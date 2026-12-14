@@ -100,13 +100,12 @@ class NoisePrewhiteningTests(unittest.TestCase):
             "sample_mprage_rovir_recon.sh",
         ):
             source = (TOOL_ROOT / "scripts" / name).read_text(encoding="utf-8")
-            # ROVir remains an experimental default-off mode.
-            expected = (
-                "NOISE_PREWHITENING=true"
-                if name in standard_launchers
-                else "NOISE_PREWHITENING=false"
+            # Canonical ROVir prewhitens by default like the standard launchers;
+            # the first assignment is the default, later ones parse the flags.
+            first_assignment = source.index("NOISE_PREWHITENING=")
+            self.assertTrue(
+                source.startswith("NOISE_PREWHITENING=true", first_assignment), name
             )
-            self.assertIn(expected, source, name)
             self.assertIn("--noise-prewhitening", source, name)
             self.assertIn("-no-noise-prewhitening", source, name)
             self.assertIn("--no-noise-prewhitening", source, name)

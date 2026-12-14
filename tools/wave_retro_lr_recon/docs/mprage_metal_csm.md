@@ -77,9 +77,20 @@ launching BART; if CSMs do not yet exist it stops before ecalib and requests a
 normal invocation that permits calibration. `--cpu-threads` accepts 1--8,
 default 8. Source-related
 flags (Ncc, prewhitening, ecalib crop and PSF processing) must match the reviewed
-normal preparation when reused. Metal mode keeps prewhitening off by default,
-so a standard tree prepared with the prewhitened MPRAGE default needs an
-explicit `--noise-prewhitening`. No new PCA/PSF fit is permitted by mismatch fallback.
+normal preparation when reused. Metal mode prewhitens by default, like the
+standard MPRAGE preparation, so it reuses a standard tree prepared with the
+prewhitened default directly; a tree prepared with `--no-noise-prewhitening`
+needs the same flag in metal mode. No new PCA/PSF fit is permitted by mismatch
+fallback.
+
+The default was validated on one in-vivo R3x1 dataset with Ncc=24 and automatic
+support, comparing prewhitened and unwhitened metal mode at the same normal
+Wavelet `0.03`. Prewhitening raised shading-insensitive white-matter SNR by
+about 10% (normal and both FISTA-r0 retrospective cases), filled the added
+support slightly better (fill/adjacent ratio 0.93 versus 0.89), and left the
+metal artefact pattern unchanged. Most of the remaining whole-brain difference
+was the smooth receive-shading change of whitening (ratio 0.82-1.25), which
+`--n4-bias-correction` removes in standard mode.
 When compatible historical PSF artifacts have a strict hash-bound accepted
 source, the existing artifact-preserving reuse policy is supported without a
 manual fitting override. Metadata records both the requested settings and the
@@ -119,12 +130,18 @@ hash. No generic search-by-filename or automatic trust of another disk is used.
 Registration is currently for standard-PCA MPRAGE source trees; it does not
 rewrite or migrate ROVir transforms, GRE trees or prior metal experiments.
 
-Normal remains Wavelet-only by default (`0.03` for VCC24; the existing transferred
-value for other counts); `--r3-lambda` explicitly overrides the normal value.
+Normal remains Wavelet-only by default. Its lambda follows the bound normal
+source like the standard branch: `0.04` for a prewhitened VCC24 source (the
+prewhitened standard native-R3x1 optimum), `0.03` for an unwhitened VCC24
+source, and the existing transferred `0.035` for other counts.
+`--r3-lambda` explicitly overrides the normal value.
 Retro remains FISTA-r0-only for native R3x2, LR-Y R3x2 and native R3x3. Both accept
 the existing mutually exclusive `--reg-full`, `--wavelet-only`, `--fista-only`
 profiles. Positive lambdas are labeled `wavelet_metal_unvalidated`, not optimal
-for the modified forward model. The independent R3x3 launcher accepts the same
+for the modified forward model. Metal outputs bind the exact pipeline
+implementation, so a metal variant written before the prewhitening default
+cannot be resumed or extended with the current code: keep it as it is, use the
+commit that wrote it, or reconstruct into a new, confirmed output root. The independent R3x3 launcher accepts the same
 switch and configuration. `--rovir`, `--include-legacy-lr` and
 `--n4-bias-correction` combinations are explicitly rejected in metal mode.
 

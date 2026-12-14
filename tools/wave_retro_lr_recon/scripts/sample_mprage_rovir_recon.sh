@@ -24,9 +24,10 @@ ROI options (choose exactly one mode):
   --null-box-file ROI_BOXES.json          may run directly
 
 Run options:
-  --noise-prewhitening   explicitly enable experimental TWIX noise-scan prewhitening
+  --noise-prewhitening   TWIX noise-scan prewhitening (default)
   --no-noise-prewhitening
-                         explicitly retain the current no-prewhitening default
+                         legacy unwhitened contract, e.g. to resume or reuse a
+                         source prepared without prewhitening
   --n4-bias-correction   create optional magnitude-only ANTs N4 derivatives
   --ecalib-crop VALUE    override normal ecalib crop or the MPRAGE default (0.6)
   -g                     use GPU for BART Wave only
@@ -51,7 +52,8 @@ TWIX_FILE="$1"
 RECONSTRUCTION_ROOT="${2%/}"
 SEQUENCE_FILE="$3"
 shift 3
-NOISE_PREWHITENING=false
+# ROVir prewhitens by default; --no-noise-prewhitening selects the legacy contract.
+NOISE_PREWHITENING=true
 N4_BIAS_CORRECTION=false
 FILTERED_ARGS=()
 for argument in "$@"; do
@@ -263,8 +265,9 @@ python "$WORKFLOW" finalize "$RECONSTRUCTION_ROOT" "$VIRTUAL_COILS" >/dev/null
 run_optional_n4 "$NIFTI_OUTPUT" "$ROVIR_ROOT/n4_bias_corrected_nifti/fista_r0"
 if [[ "$(python "$WORKFLOW" context "$RECONSTRUCTION_ROOT" --field sampling_class)" == "R3x1" ]]; then
     # Keep the selected R3x1 Wavelet branch visible and resumable in this launcher.
-    python "$WORKFLOW" wavelet-context "$RECONSTRUCTION_ROOT" >/dev/null
-    WAVELET_LAMBDA="3.5e-2"
+    # Lambda follows the bound source: 4e-2 when prewhitened, else the legacy 3.5e-2.
+    WAVELET_LAMBDA="$(python "$WORKFLOW" wavelet-context "$RECONSTRUCTION_ROOT" --field wavelet_lambda_text)"
+    echo "Normal ROVir Wavelet lambda: $WAVELET_LAMBDA"
     WAVELET_BART_OUTPUT="$BART_OUTPUT/optimal_wavelet"
     WAVELET_NIFTI_OUTPUT="$ROVIR_ROOT/nifti/optimal_wavelet"
     mkdir -p "$WAVELET_BART_OUTPUT" "$WAVELET_NIFTI_OUTPUT"

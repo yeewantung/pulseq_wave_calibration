@@ -11,7 +11,7 @@ from test_metal_auto import automatic_fixture, mocked_auto, raw_files
 from test_metal_pipeline import arguments, fake_convert
 from wave_retro_lr.bart_io import sha256_file
 from wave_retro_lr.metal_export import (LEGACY_PIPELINE_SHA256, LEGACY_PIPELINE_BYTES,
-    LAYOUT_FIX_PIPELINE_SHA256, export_files, legacy_export_request)
+    LAYOUT_FIX_PIPELINE_SHA256, LAYOUT_FIX_PIPELINE_SHA256S, export_files, legacy_export_request)
 from wave_retro_lr.metal_pipeline import run_pipeline
 from wave_retro_lr.metal_workflow import read_json
 from wave_retro_lr.nifti_collection import build_mprage_nifti_collection
@@ -59,6 +59,12 @@ def legacy_failure(root: Path) -> Path:
 
 class MetalExportTests(unittest.TestCase):
     """Test the production layout rather than assuming mocked exports are flat."""
+
+    def test_live_pipeline_is_a_reviewed_layout_fix_revision(self):
+        """Fail loudly when metal_pipeline.py changes without reviewing legacy upgrades."""
+        live = sha256_file(Path(__file__).parents[1]/"wave_retro_lr/metal_pipeline.py")
+        self.assertIn(live, LAYOUT_FIX_PIPELINE_SHA256S)
+        self.assertIn(LAYOUT_FIX_PIPELINE_SHA256, LAYOUT_FIX_PIPELINE_SHA256S)
 
     def test_exact_upgrade_only(self):
         """Reject unknown old/new code, solver changes and converter changes during compatibility reuse."""

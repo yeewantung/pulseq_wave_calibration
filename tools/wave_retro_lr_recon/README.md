@@ -71,8 +71,10 @@ default; `--no-noise-prewhitening` selects the legacy unwhitened contract and
 is required to resume an `OUTPUT_ROOT/vccN` tree prepared without whitening
 (see [MPRAGE noise-prewhitening default](docs/mprage_noise_prewhitening_default.md)
 and [GRE noise-prewhitening default](docs/gre_noise_prewhitening_default.md)).
-MPRAGE ROVir, metal, and custom-CSM modes keep prewhitening off unless
-`--noise-prewhitening` is given.
+Canonical MPRAGE ROVir and metal mode also prewhiten by default; on a
+prewhitened source their normal Wavelet uses `4e-2` (metal: VCC24 only).
+MPRAGE custom-CSM mode keeps prewhitening off unless `--noise-prewhitening`
+is given.
 GRE supports the same count-specific standard reconstruction profiles but
 intentionally excludes ROVir and N4. The single `OUTPUT_ROOT/nifti_collection/` keeps complete `vccN`
 and MPRAGE ROVir variants additive.

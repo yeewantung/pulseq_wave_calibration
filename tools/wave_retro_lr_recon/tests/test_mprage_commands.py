@@ -219,7 +219,11 @@ class SampleCommandTests(unittest.TestCase):
         self.assertIn("Reusing complete nested ROVir magnitude/phase NIfTI outputs", source)
         self.assertIn("existing ROVir NIfTI output is incomplete or ambiguous", source)
         self.assertNotIn("sample_mprage_rovir_normal_wavelet_recon.sh", source)
-        self.assertIn('WAVELET_LAMBDA="3.5e-2"', source)
+        self.assertNotIn('WAVELET_LAMBDA="3.5e-2"', source)
+        self.assertIn(
+            'wavelet-context "$RECONSTRUCTION_ROOT" --field wavelet_lambda_text',
+            source,
+        )
         self.assertIn('WAVELET_ARGS=(-w -f -r "$WAVELET_LAMBDA"', source)
         self.assertIn("wavelet-context", source)
         self.assertIn("finalize-wavelet", source)
@@ -608,6 +612,9 @@ class SampleCommandTests(unittest.TestCase):
                 "bart_inputs": str(inputs),
                 "coil_sens": str(coil_sens),
                 "normal_rovir_contract": str(contract),
+                "wavelet_lambda": 0.035,
+                "wavelet_lambda_text": "3.5e-2",
+                "noise_prewhitening_applied": False,
             }
             with patch(
                 "wave_retro_lr.rovir_workflow.normal_rovir_wavelet_context",
@@ -618,6 +625,16 @@ class SampleCommandTests(unittest.TestCase):
             self.assertEqual(first, second)
             self.assertEqual(first["selected_regularization"]["lambda"], 0.035)
             self.assertFalse(first["selected_regularization"]["optimized_for_rovir"])
+            # Unwhitened manifests keep exactly their historical keys.
+            self.assertEqual(
+                set(first["selected_regularization"]),
+                {
+                    "method",
+                    "lambda",
+                    "reused_from_standard_coil_experiment",
+                    "optimized_for_rovir",
+                },
+            )
             self.assertTrue((branch / "manifest.json").is_file())
             self.assertEqual(
                 contract.read_text(encoding="utf-8"),

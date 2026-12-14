@@ -23,7 +23,7 @@ from scripts.mprage_metal_pipeline import parser
 from wave_retro_lr.bart_io import cfl_record, open_cfl, sha256_file
 from wave_retro_lr.metal_pipeline import (
     branch_settings, load_configuration, locked_directory, prepare_case_maps,
-    run_pipeline, validate_options, validate_invocation,
+    run_pipeline, validate_options, validate_invocation, source_prewhitening_applied,
 )
 from wave_retro_lr.metal_workflow import read_json, write_json, file_record
 from wave_retro_lr.standard import prepared_artifact_records
@@ -103,6 +103,24 @@ class MetalPipelineTests(unittest.TestCase):
         self.assertTrue(all(r[2:4] == ("fista", 0.) for r in result))
         self.assertEqual(len(branch_settings("retro", "reg-full", 24, None)), 6)
         self.assertEqual(branch_settings("normal", None, 16, .02)[0][3], .02)
+
+    def test_prewhitened_sources_follow_the_standard_normal_lambda(self):
+        """Use 0.04 only for a prewhitened VCC24 source; keep retro and overrides."""
+        self.assertEqual(branch_settings("normal", None, 24, None, True)[0][3], .04)
+        self.assertEqual(branch_settings("normal", None, 24, None, False)[0][3], .03)
+        self.assertEqual(branch_settings("normal", None, 16, None, True)[0][3], .035)
+        self.assertEqual(branch_settings("normal", None, 24, .02, True)[0][3], .02)
+        self.assertEqual(branch_settings("retro", "reg-full", 24, None, True),
+                         branch_settings("retro", "reg-full", 24, None, False))
+        with tempfile.TemporaryDirectory() as temporary:
+            manifest = Path(temporary)/"manifest.json"
+            for payload, expected in (({}, False), ({"noise_prewhitening": {"applied": True}}, True),
+                                      ({"noise_prewhitening": {"applied": False}}, False)):
+                manifest.write_text(json.dumps(payload))
+                self.assertIs(source_prewhitening_applied(manifest), expected)
+            manifest.write_text(json.dumps({"noise_prewhitening": {"status": "applied"}}))
+            with self.assertRaises(ValueError):
+                source_prewhitening_applied(manifest)
 
     def test_invalid_flags_fail_without_outputs(self):
         """Accept explicit GPU but reject ROVir, N4, invalid bounds and conflicting profiles."""

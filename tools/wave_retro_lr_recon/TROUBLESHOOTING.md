@@ -60,9 +60,12 @@ explicitly. TSE always whitens. Inspect
 - `not_applied_empirically_already_white` means the measured covariance met
   both recorded identity thresholds; and
 - `not_applied_disabled` means an explicit disable flag or a default-off
-  workflow (MPRAGE ROVir, metal, custom CSM, or a standard tree prepared
-  before the default changed) selected no whitening. `request.default`
-  records the default that was in force when the inputs were prepared.
+  workflow (MPRAGE custom CSM, or a tree prepared before the default changed)
+  selected no whitening. `request.default` records the default that was in
+  force when the inputs were prepared. Inputs that metal mode or a ROVir-only
+  source anchor prepares still record `request.default: false`, because those
+  paths share the default-off MPRAGE preparation API; `request.enabled` is the
+  authoritative request.
 
 `MDH_RAWDATACORRECTION` is recorded but is not interpreted as proof of noise
 whitening because pyMapVBVD does not implement that correction. A populated
@@ -70,10 +73,10 @@ noise scan with non-finite values, too few samples, a singular covariance, an
 ambiguous measurement, or a coil-count mismatch fails instead of falling back.
 Do not delete the matrix or edit the status. Switching between explicitly
 enabled and default/explicitly disabled modes requires a separate clean source tree and a newly matched
-PCA basis and CSM for newly prepared manifests. In the default-off MPRAGE
-ROVir, metal, and custom-CSM modes, historical complete manifests without this
-field remain reusable as unchanged legacy unwhitened inputs; they are neither
-rewritten nor claimed to be prewhitened.
+PCA basis and CSM for newly prepared manifests. In the MPRAGE ROVir, metal,
+and custom-CSM modes, historical complete manifests without this field remain
+reusable as unchanged legacy unwhitened inputs; they are neither rewritten nor
+claimed to be prewhitened.
 
 Standard GRE and MPRAGE preparation are stricter because their defaults
 changed. One `OUTPUT_ROOT/vccN` tree holds one whitening state, and
@@ -89,8 +92,12 @@ retrospective, and R3x3 commands alike. A prewhitened tree likewise refuses
 `--no-noise-prewhitening`. Never edit the manifest to change its state. See
 [GRE noise prewhitening default](docs/gre_noise_prewhitening_default.md) and
 [MPRAGE noise prewhitening default](docs/mprage_noise_prewhitening_default.md).
-A metal, custom-CSM, or ROVir run on a prewhitened standard tree needs an
-explicit `--noise-prewhitening`.
+A custom-CSM run on a prewhitened standard tree needs an explicit
+`--noise-prewhitening`. Metal mode and canonical ROVir prewhiten by default and
+instead need `--no-noise-prewhitening` on a standard tree prepared without
+whitening. A metal variant written before the metal prewhitening default
+cannot be resumed with the current code because metal outputs bind the exact
+pipeline implementation.
 
 The prewhitened MPRAGE Ncc=24 reassessment is complete: prewhitened VCC24
 normal output is written under `wavelet_selected_prewhitened_vcc24` at `4e-2`,

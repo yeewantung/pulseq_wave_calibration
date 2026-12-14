@@ -14,9 +14,11 @@ The MPRAGE Python preparation APIs (`prepare_normal_mprage`,
 `noise_prewhitening=False` and their legacy reuse rules unless the caller
 passes `standard_prewhitening_contract=True`, as the standard CLIs do. This
 differs from GRE because the metal and custom-CSM pipelines share these APIs
-and must keep their behavior. MPRAGE ROVir, metal (`--metal-csm-extrapolation`),
-and custom-CSM (`--custom-csm`) modes keep whitening opt-in
-(`--noise-prewhitening`).
+and must keep their behavior. MPRAGE custom-CSM (`--custom-csm`) mode keeps
+whitening opt-in (`--noise-prewhitening`). Metal mode
+(`--metal-csm-extrapolation`) and canonical ROVir prewhiten by default; see
+[MPRAGE metal CSM](mprage_metal_csm.md) and
+[MPRAGE ROVir reconstruction](mprage_rovir_reconstruction.md).
 
 ## What the default does
 
@@ -82,12 +84,19 @@ standard variant's `source_contract.noise_prewhitening` (`status`, `applied`,
 ### Default-off modes on a prewhitened tree
 
 Metal, custom-CSM, and ROVir modes reuse a standard tree whose request enabled
-whitening only when their own request also enables it. Their default request
-is unwhitened, so a tree prepared with the new standard default needs an
-explicit `--noise-prewhitening` in these modes; without it they stop with
-their existing source- or prewhitening-mismatch errors. Their behavior on
-unwhitened trees is unchanged. Metal Wavelet values are unchanged and stay
-labeled `wavelet_metal_unvalidated`.
+whitening only when their own request also enables it. The custom-CSM default
+request is unwhitened, so a tree prepared with the new standard default needs
+an explicit `--noise-prewhitening` in that mode; without it it stops with its
+existing source- or prewhitening-mismatch error. Its behavior on unwhitened
+trees is unchanged.
+
+Metal mode and canonical ROVir request whitening by default, so they bind a
+prewhitened standard tree directly. On a prewhitened source the metal normal
+VCC24 Wavelet (`wavelet_metal_unvalidated`) uses `0.04` and the ROVir normal
+R3x1 Wavelet uses `4e-2`. A standard tree prepared with
+`--no-noise-prewhitening` needs the same flag in metal mode and in the ROVir
+`inspect` and `run` commands; there the metal VCC24 Wavelet stays at `0.03`
+and the ROVir Wavelet at `3.5e-2`.
 
 ## Branches and Wavelet values
 

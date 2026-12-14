@@ -209,7 +209,8 @@ def run_automatic_pipeline(args) -> Path:
     source paths/settings/algorithm; existing output or preparation mismatch is
     never cleared. Outputs use the user-selected vccN_metal_csm layout.
     """
-    from .metal_pipeline import locked_directory, validate_options, branch_settings, prepare_case_maps, run_branch
+    from .metal_pipeline import (locked_directory, validate_options, branch_settings, prepare_case_maps,
+                                 run_branch, source_prewhitening_applied)
     from .mprage import _file_identity, prepare_normal_mprage, prepare_retro_mprage, prepare_retro_mprage_r3x3
 
     validate_options(args)
@@ -245,7 +246,8 @@ def run_automatic_pipeline(args) -> Path:
             write_json(source_path, source)
         native = prepare_auto_maps(destination, source)
         settings = {"config": AUTO_POLICY}
-        for case, branch, method, value, profile in branch_settings(args.mode, args.profile, args.virtual_coils, args.r3_lambda):
+        for case, branch, method, value, profile in branch_settings(args.mode, args.profile, args.virtual_coils,
+                                                                    args.r3_lambda, source_prewhitening_applied(normal)):
             prepared = normal if case == "normal" else root/f"vcc{args.virtual_coils}/retro/{case}/bart_inputs/manifest.json"
             candidate = prepare_case_maps(destination, case, prepared, native)
             run_branch(destination, case, branch, method, value, profile, prepared, native, candidate, settings, args)

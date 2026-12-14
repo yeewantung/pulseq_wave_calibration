@@ -634,19 +634,20 @@ class MprageCommandLineDefaultTests(unittest.TestCase):
                     parser.parse_args([*self.ARGUMENTS, flag]).noise_prewhitening, False
                 )
 
-    def test_metal_and_custom_parsers_keep_the_legacy_default(self) -> None:
-        """Keep metal and custom-CSM dispatch default-off."""
+    def test_metal_parser_whitens_and_custom_parser_keeps_the_legacy_default(self) -> None:
+        """Whiten metal dispatch by default; keep custom-CSM dispatch default-off."""
 
         metal = metal_parser().parse_args([*self.ARGUMENTS, "--mode", "normal"])
-        self.assertIs(metal.noise_prewhitening, False)
+        self.assertIs(metal.noise_prewhitening, True)
+        for flag in ("-no-noise-prewhitening", "--no-noise-prewhitening"):
+            disabled = metal_parser().parse_args(
+                [*self.ARGUMENTS, "--mode", "normal", flag]
+            )
+            self.assertIs(disabled.noise_prewhitening, False)
         custom = custom_parser().parse_args(
             [*self.ARGUMENTS, "--mode", "normal", "--custom-csm", "custom.json"]
         )
         self.assertIs(custom.noise_prewhitening, False)
-        enabled = metal_parser().parse_args(
-            [*self.ARGUMENTS, "--mode", "normal", "--noise-prewhitening"]
-        )
-        self.assertIs(enabled.noise_prewhitening, True)
 
     def test_preparation_clis_request_the_standard_contract(self) -> None:
         """Forward the parsed request together with the standard contract."""

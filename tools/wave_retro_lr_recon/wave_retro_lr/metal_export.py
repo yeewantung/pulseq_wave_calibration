@@ -15,6 +15,14 @@ from .metal_workflow import file_record, read_json, write_json
 LEGACY_PIPELINE_SHA256 = "8c158f559308c1bef8a2337d1978730ae7e7bbb27ba6dbff20c092c71e6566c1"
 LEGACY_PIPELINE_BYTES = 23326
 LAYOUT_FIX_PIPELINE_SHA256 = "2b37387e44c477b4aeba64b371e797f20c73b9d161a42ccbccae157782d99dd9"
+# Reviewed later pipeline revisions that keep the layout fix. The 2026-12
+# revision changes only the normal Wavelet default on prewhitened sources,
+# which no legacy request used; an upgrade still requires every other request
+# field to equal the current request.
+LAYOUT_FIX_PIPELINE_SHA256S = frozenset({
+    LAYOUT_FIX_PIPELINE_SHA256,
+    "9054ce4e3e56adadf434d394f0b5e68d71c1ce97eef1b33018cbe1c694fcb473",
+})
 
 
 def legacy_export_request(saved: dict, current: dict) -> bool:
@@ -30,7 +38,7 @@ def legacy_export_request(saved: dict, current: dict) -> bool:
         old = candidate["software_sha256"]
         new = current.get("software_sha256", {})
         if (old.get("metal_pipeline.py") == LEGACY_PIPELINE_SHA256 and "metal_export.py" not in old
-                and new.get("metal_pipeline.py") == LAYOUT_FIX_PIPELINE_SHA256):
+                and new.get("metal_pipeline.py") in LAYOUT_FIX_PIPELINE_SHA256S):
             old["metal_pipeline.py"] = new.get("metal_pipeline.py")
             old["metal_export.py"] = new.get("metal_export.py")
             changed = True
@@ -40,7 +48,7 @@ def legacy_export_request(saved: dict, current: dict) -> bool:
         new_record = new_impl.get("metal_pipeline.py", new_impl)
         expected = {"path": new_record.get("path"), "sha256": LEGACY_PIPELINE_SHA256,
                     "size_bytes": LEGACY_PIPELINE_BYTES}
-        if old_record == expected and new_record.get("sha256") == LAYOUT_FIX_PIPELINE_SHA256:
+        if old_record == expected and new_record.get("sha256") in LAYOUT_FIX_PIPELINE_SHA256S:
             if "metal_pipeline.py" in old_impl:
                 candidate["implementation"]["metal_pipeline.py"] = new_record
             else:

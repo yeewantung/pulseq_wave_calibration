@@ -15,9 +15,9 @@ def parser():
     """Return the standard preparation CLI extended with explicit metal/profile options."""
     from scripts.prepare_mprage_normal import _parser
 
-    # Metal mode keeps its legacy unwhitened default; only standard MPRAGE
-    # preparation whitens by default.
-    result = _parser(noise_prewhitening_default=False)
+    # Metal mode prewhitens by default like standard MPRAGE preparation;
+    # --no-noise-prewhitening selects the legacy unwhitened contract.
+    result = _parser(noise_prewhitening_default=True)
     result.description = __doc__
     result.add_argument("--mode", choices=("normal", "retro", "r3x3"), required=True)
     result.add_argument("--metal-csm-extrapolation", action="store_true")

@@ -13,6 +13,7 @@ TOOL_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(TOOL_ROOT))
 
 from wave_retro_lr.rovir_workflow import (  # noqa: E402
+    ROVIR_NOISE_PREWHITENING_DEFAULT,
     approve_and_prepare_solver,
     finalize_existing_normal_rovir,
     finalize_normal_rovir,
@@ -55,7 +56,7 @@ def _parser() -> argparse.ArgumentParser:
         "--noise-prewhitening",
         dest="noise_prewhitening",
         action="store_true",
-        default=False,
+        default=ROVIR_NOISE_PREWHITENING_DEFAULT,
     )
     prewhitening.add_argument(
         "-no-noise-prewhitening",
