@@ -12,7 +12,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 def parser() -> argparse.ArgumentParser:
     """Return a strict MPRAGE custom-CSM parser with mutually exclusive profiles."""
     from scripts.prepare_mprage_normal import _parser
-    result = _parser()
+    # Custom-CSM mode keeps its legacy unwhitened default; only standard
+    # MPRAGE preparation whitens by default.
+    result = _parser(noise_prewhitening_default=False)
     result.description = __doc__
     result.set_defaults(virtual_coils=None)
     result.add_argument("--mode", choices=("normal", "retro", "r3x3"), required=True)

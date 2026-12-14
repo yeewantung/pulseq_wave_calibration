@@ -24,6 +24,7 @@ from wave_retro_lr.gre import (  # noqa: E402
     prepare_retro_gre_r3x3,
 )
 from wave_retro_lr.mprage import (  # noqa: E402
+    MPRAGE_NOISE_PREWHITENING_DEFAULT,
     prepare_normal_mprage,
     prepare_retro_mprage,
     prepare_retro_mprage_r3x3,
@@ -66,10 +67,11 @@ class NoisePrewhiteningTests(unittest.TestCase):
     """Validate default, fallback, numerical, and provenance behavior."""
 
     def test_cli_defaults_follow_modality_policy_and_accept_explicit_modes(self) -> None:
-        """Whiten GRE by default, keep MPRAGE opt-in, and expose both flags."""
+        """Whiten standard GRE and MPRAGE by default and expose both flags."""
 
         self.assertIs(GRE_NOISE_PREWHITENING_DEFAULT, True)
-        for parser, expected_default in ((mprage_parser(), False), (gre_parser(), True)):
+        self.assertIs(MPRAGE_NOISE_PREWHITENING_DEFAULT, True)
+        for parser, expected_default in ((mprage_parser(), True), (gre_parser(), True)):
             default = parser.parse_args(["input.dat", "output", "input.seq"])
             self.assertIs(default.noise_prewhitening, expected_default)
             enabled = parser.parse_args(
@@ -98,9 +100,10 @@ class NoisePrewhiteningTests(unittest.TestCase):
             "sample_mprage_rovir_recon.sh",
         ):
             source = (TOOL_ROOT / "scripts" / name).read_text(encoding="utf-8")
+            # ROVir remains an experimental default-off mode.
             expected = (
                 "NOISE_PREWHITENING=true"
-                if name in gre_launchers
+                if name in standard_launchers
                 else "NOISE_PREWHITENING=false"
             )
             self.assertIn(expected, source, name)
@@ -117,7 +120,11 @@ class NoisePrewhiteningTests(unittest.TestCase):
             )
 
     def test_public_preparation_api_defaults_follow_modality_policy(self) -> None:
-        """Whiten standard GRE by default; keep MPRAGE and ROVir APIs default-off."""
+        """Whiten the GRE APIs by default; keep the MPRAGE and ROVir APIs default-off.
+
+        The standard MPRAGE default lives in its CLIs because metal and
+        custom-CSM preparation share the MPRAGE Python API.
+        """
 
         for function in (
             prepare_normal_mprage,

@@ -22,6 +22,8 @@ done
 
 usage() {
     echo "Usage: $0 TWIX.dat OUTPUT_ROOT SEQUENCE.seq [--virtual-coils N] [--noise-prewhitening | --no-noise-prewhitening] [--n4-bias-correction] [--ecalib-crop VALUE] [-g]"
+    echo "       (default: --noise-prewhitening; --no-noise-prewhitening selects the legacy unwhitened contract"
+    echo "        and is required to resume an OUTPUT_ROOT prepared without whitening)"
     echo "       [--reg-full | --wavelet-only | --fista-only] (default: --fista-only)"
     echo "       [--metal-csm-extrapolation [--metal-csm-config CASE.local.json] [--metal-prepare-only] [--cpu-threads 1..8]]"
     echo "       Metal mode: automatic raw/input preparation, optional manual ROI config, -g for BART; see docs/mprage_metal_csm.md."
@@ -34,7 +36,7 @@ if [[ "${1:-}" == -h || "${1:-}" == --help ]]; then usage; exit 0; fi
 [[ $# -ge 3 ]] || { usage >&2; exit 2; }
 TWIX_FILE="$1"; OUTPUT_ROOT="${2%/}"; SEQUENCE_FILE="$3"; shift 3
 VIRTUAL_COILS=24; ECALIB_CROP="0.6"; USE_GPU=false
-NOISE_PREWHITENING=false
+NOISE_PREWHITENING=true
 N4_BIAS_CORRECTION=false
 RECON_PROFILE="fista-only"; PROFILE_EXPLICIT=false
 PSF_COEFFICIENT_PROCESSING="sine-line"
@@ -134,6 +136,9 @@ run_branch() {
     run_optional_n4 "$nifti_root" "$CASE_ROOT/n4_bias_corrected_nifti/$branch"
 }
 
+# Retrospective prewhitened Wavelet branches keep the unvalidated label: the
+# prewhitened native-R3x3 VCC24 optimum is 4e-2 (refined 0.0401), where 4.5e-2
+# costs +0.34% NRMSE, so no new value is applied.
 if [[ "$RECON_PROFILE" == reg-full || "$RECON_PROFILE" == fista-only ]]; then run_branch fista_r0 fista 0 BARTWaveMPRAGENativeR3x3FISTAR0; fi
 if [[ "$RECON_PROFILE" == reg-full || "$RECON_PROFILE" == wavelet-only ]]; then
     if [[ "$PREWHITENING_APPLIED" == true ]]; then

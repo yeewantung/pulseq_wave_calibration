@@ -38,6 +38,9 @@ User review selected MPRAGE VCC24 `lambda=3e-2`. It led brain NRMSE and was
 effectively tied across the `2.5e-2` to `3.5e-2` quantitative/visual plateau.
 This manual decision is consumed only by the measured MPRAGE VCC24 native-R3x1
 normal launcher; it is not extrapolated to retrospective cases or GRE.
+Since 2026-12-14 this unwhitened value applies only to measured trees
+prepared with `--no-noise-prewhitening`; prewhitened measured MPRAGE uses
+`4e-2` (see the noise-controlled MPRAGE sweep below).
 
 User review independently retained the shared GRE VCC24 native-R3x1
 `lambda=1.5e-2` across both echoes. It is the balanced central-plateau choice
@@ -82,6 +85,18 @@ read-only after hash verification, and writes only new `*_r3x2_cases` paths.
 `compare_noise_controlled_runs.py --evaluation-stem coarse --evaluation-stem
 coarse_r3x2_cases --name alpha_comparison_all_cases` compares all four cases
 in one figure.
+
+`scripts/mprage_noise_controlled_sweep.py` runs the same recorrupted-split
+design on the prewhitened VCC24 MPRAGE source (native R3x1 and R3x3, one
+volume per case); see
+[`synthetic_mprage_noise_controlled_sweep.md`](docs/synthetic_mprage_noise_controlled_sweep.md).
+At alpha 0.6 the brain complex NRMSE with reference noise removed has its grid
+optimum at `4e-2` for both native R3x1 (refined `0.0390`) and native R3x3
+(refined `0.0401`); the unwhitened `3e-2` costs +0.89% and +1.76%. The
+alpha-1.2 check scales both by 1.45. Measured MPRAGE now prewhitens by default
+and uses `4e-2` as `wavelet_selected_prewhitened_vcc24`. The comparison script
+reads these single-volume runs directly: without `*_shared_lambda` tables it
+takes the per-volume table, which must then hold one volume per case.
 
 **GRE NIfTI orientation.** Format-version-4 GRE sweep configurations accept
 `"nifti_array_axis_convention": "product_adjgre"`, which the example config

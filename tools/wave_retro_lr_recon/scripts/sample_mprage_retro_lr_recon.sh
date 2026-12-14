@@ -23,6 +23,8 @@ done
 usage() {
     echo "Custom CSM: append --custom-csm MANIFEST.json [--custom-prepare-only], with --rovir when applicable."
     echo "Usage: $0 TWIX.dat OUTPUT_ROOT SEQUENCE.seq [--virtual-coils N] [--noise-prewhitening | --no-noise-prewhitening] [--n4-bias-correction] [--ecalib-crop VALUE] [-g]"
+    echo "       (default: --noise-prewhitening; --no-noise-prewhitening selects the legacy unwhitened contract"
+    echo "        and is required to resume an OUTPUT_ROOT prepared without whitening)"
     echo "       [--reg-full | --wavelet-only | --fista-only] (default: --fista-only)"
     echo "       [--metal-csm-extrapolation [--metal-csm-config CASE.local.json] [--metal-prepare-only] [--cpu-threads 1..8]]"
     echo "       Metal mode: automatic raw/input preparation, optional manual ROI config, -g for BART; see docs/mprage_metal_csm.md."
@@ -45,7 +47,7 @@ PROFILE_EXPLICIT=false
 USE_GPU=false
 USE_ROVIR=false
 INCLUDE_LEGACY_LR=false
-NOISE_PREWHITENING=false
+NOISE_PREWHITENING=true
 N4_BIAS_CORRECTION=false
 PSF_COEFFICIENT_PROCESSING="sine-line"
 PSF_FIT_KX_MIN=""; PSF_FIT_KX_MAX=""
@@ -195,6 +197,8 @@ run_case_branch() {
     run_optional_n4 "$nifti_root" "$RETRO_ROOT/$case_id/n4_bias_corrected_nifti/$branch"
 }
 
+# Retrospective prewhitened Wavelet branches keep their values and the
+# unvalidated label: no prewhitened native-R3x2 or LR-Y-R3x2 MPRAGE sweep exists.
 for case_id in native_r3x2 lr_y_1p5mm_r3x2; do
     maps="$NORMAL_OUTPUT/coil_sens"; [[ "$case_id" == lr_y_1p5mm_r3x2 ]] && maps="$RETRO_ROOT/$case_id/bart_inputs/coil_sens"
     wavelet_lambda=3.5e-2; [[ "$case_id" == lr_y_1p5mm_r3x2 ]] && wavelet_lambda=2.5e-2

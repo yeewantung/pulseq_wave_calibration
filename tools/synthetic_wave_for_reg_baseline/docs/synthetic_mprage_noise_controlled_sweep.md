@@ -110,7 +110,7 @@ primary and shared-noise references. When `BART_ECALIB_LOCK` names a lock
 file, `prepare-source` and `prepare-csm` run under `flock` on it. Every stage
 appends its wall time and peak RSS to `logs/stage_resources.tsv`.
 
-## Resources (macha, RTX PRO 6000 Blackwell, 250 GiB RAM)
+## Resources (RTX PRO 6000 Blackwell GPU, 250 GiB RAM)
 
 | Item | Measured or estimated |
 | --- | --- |
@@ -121,3 +121,28 @@ appends its wall time and peak RSS to `logs/stage_resources.tsv`.
 
 Two runs (for example two `alpha` values) can share the GPU; their
 memory-heavy CPU stages serialize through the lock.
+
+## Results (2026-12-14)
+
+Both runs used seed 20261212 and the same 16-value Wavelet grid (`0.01` to
+`0.15`) plus the FISTA lambda-zero control. The minima below are for brain
+complex NRMSE against the independent reference with the expected reference
+noise removed. "Refined" is a parabola in log(lambda) through the grid minimum
+and its neighbours. No minimum lies at a grid edge.
+
+| Case | alpha | Grid optimum | Refined | Cost of `3e-2` | Cost of `4.5e-2` | FISTA-r0 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| native R3x1 | 0.6 | `0.04` | `0.0390` | +0.89% | +0.33% | +16% |
+| native R3x3 | 0.6 | `0.04` | `0.0401` | +1.76% | +0.34% | +27% |
+| native R3x1 | 1.2 | `0.06` | `0.0570` | +5.3% | +1.05% | +23% |
+| native R3x3 | 1.2 | `0.06` | `0.0580` | +8.9% | +1.9% | +37% |
+
+- The magnitude-metric optima are lower: `0.0307` (R3x1) and `0.0330` (R3x3)
+  at alpha 0.6.
+- The alpha-1.2 optima are 1.45 times the alpha-0.6 optima. The ratio of the
+  normalized noise predicts 1.34.
+- The shared-noise reference puts the alpha-0.6 R3x1 optimum at `0.0234`,
+  40% below the unbiased value.
+- `scripts/compare_noise_controlled_runs.py` writes the two-alpha comparison
+  (`figures/alpha_comparison/`, `evaluation/alpha_comparison/`) into both run
+  roots. The registry holds the selection and its hashes.

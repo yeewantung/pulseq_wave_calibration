@@ -48,20 +48,21 @@ matched.
 
 ## Noise prewhitening is skipped or an existing tree is rejected
 
-Standard GRE preparation whitens receive noise with the TWIX noise-adjust scan
-by default; `--no-noise-prewhitening` selects the legacy unwhitened contract.
-MPRAGE keeps prewhitening off by default until its prewhitened Wavelet
-reassessment exists; pass `--noise-prewhitening` to enable it explicitly. TSE
-always whitens. Inspect
+Standard GRE and MPRAGE preparation whiten receive noise with the TWIX
+noise-adjust scan by default; `--no-noise-prewhitening` selects the legacy
+unwhitened contract. MPRAGE ROVir, metal, and custom-CSM modes keep
+prewhitening off by default; pass `--noise-prewhitening` to enable it
+explicitly. TSE always whitens. Inspect
 `normal/bart_inputs/manifest.json` at `noise_prewhitening.status`:
 
 - `applied` means image data and integrated ACS used the recorded transform;
 - `not_applied_no_noise_scan` is the allowed missing-noise fallback;
 - `not_applied_empirically_already_white` means the measured covariance met
   both recorded identity thresholds; and
-- `not_applied_disabled` means the MPRAGE default-off policy or an explicit
-  disable flag selected no whitening. `request.default` records the
-  modality default that was in force when the inputs were prepared.
+- `not_applied_disabled` means an explicit disable flag or a default-off
+  workflow (MPRAGE ROVir, metal, custom CSM, or a standard tree prepared
+  before the default changed) selected no whitening. `request.default`
+  records the default that was in force when the inputs were prepared.
 
 `MDH_RAWDATACORRECTION` is recorded but is not interpreted as proof of noise
 whitening because pyMapVBVD does not implement that correction. A populated
@@ -69,25 +70,37 @@ noise scan with non-finite values, too few samples, a singular covariance, an
 ambiguous measurement, or a coil-count mismatch fails instead of falling back.
 Do not delete the matrix or edit the status. Switching between explicitly
 enabled and default/explicitly disabled modes requires a separate clean source tree and a newly matched
-PCA basis and CSM for newly prepared manifests. For MPRAGE, historical complete
-manifests without this field remain reusable under the default invocation as
-unchanged legacy unwhitened inputs; they are neither rewritten nor claimed to
-be prewhitened.
+PCA basis and CSM for newly prepared manifests. In the default-off MPRAGE
+ROVir, metal, and custom-CSM modes, historical complete manifests without this
+field remain reusable as unchanged legacy unwhitened inputs; they are neither
+rewritten nor claimed to be prewhitened.
 
-GRE is stricter because its default changed. One `OUTPUT_ROOT/vccN` tree holds
-one whitening state, and GRE preparation refuses to reuse a tree prepared
-under the other state, before touching any file. Trees prepared before the
-default changed (`not_applied_disabled`, or no `noise_prewhitening` field)
-stop with `Existing GRE inputs in ... were prepared without noise
-prewhitening`. Either rerun the same command with `--no-noise-prewhitening` to
-resume or extend that tree exactly as before, or choose a new, confirmed
-`OUTPUT_ROOT` for the prewhitened default. A prewhitened tree likewise refuses
+Standard GRE and MPRAGE preparation are stricter because their defaults
+changed. One `OUTPUT_ROOT/vccN` tree holds one whitening state, and
+preparation refuses to reuse a tree prepared under the other state, before
+touching any file. Trees prepared before the default changed
+(`not_applied_disabled`, or no `noise_prewhitening` field) stop with
+`Existing GRE inputs in ... were prepared without noise prewhitening` or
+`Existing MPRAGE inputs in ... were prepared without noise prewhitening`.
+Either rerun the same command with `--no-noise-prewhitening` to resume or
+extend that tree exactly as before, or choose a new, confirmed `OUTPUT_ROOT`
+for the prewhitened default. For MPRAGE, add the flag to the normal,
+retrospective, and R3x3 commands alike. A prewhitened tree likewise refuses
 `--no-noise-prewhitening`. Never edit the manifest to change its state. See
-[GRE noise prewhitening default](docs/gre_noise_prewhitening_default.md).
+[GRE noise prewhitening default](docs/gre_noise_prewhitening_default.md) and
+[MPRAGE noise prewhitening default](docs/mprage_noise_prewhitening_default.md).
+A metal, custom-CSM, or ROVir run on a prewhitened standard tree needs an
+explicit `--noise-prewhitening`.
 
-If whitening is actually applied, the earlier MPRAGE `3e-2` Ncc=24 selection is
-not promoted to the modified pipeline; prewhitened MPRAGE normal output is
-labeled `wavelet_prewhitening_unvalidated` until its reassessment is reviewed.
+The prewhitened MPRAGE Ncc=24 reassessment is complete: prewhitened VCC24
+normal output is written under `wavelet_selected_prewhitened_vcc24` at `4e-2`,
+the native-R3x1 grid optimum of the noise-controlled sweep (the unwhitened
+`3e-2` costs +0.89% there). Other prewhitened MPRAGE counts and retrospective
+Wavelet branches keep `wavelet_prewhitening_unvalidated` at their existing
+values. Because `mprage.py` participates in the PSF software hash binding,
+resuming an existing MPRAGE tree after this update takes the
+artifact-preserving reuse path and writes the attestation described in
+[Reuse an accepted MPRAGE PSF after a software update](#reuse-an-accepted-mprage-psf-after-a-software-update).
 The prewhitened GRE Ncc=24 reassessment is complete: prewhitened VCC24 normal
 output is written under `wavelet_selected_prewhitened_vcc24` at the shared
 `1.5e-2`. Other prewhitened GRE counts and retrospective Wavelet branches keep
@@ -143,8 +156,12 @@ and must not be repaired by editing either manifest.
 
 Wavelet constants inherited from the Ncc=12 studies are written under
 `wavelet_transferred_vcc12`. The reviewed MPRAGE Ncc=24 native-R3x1 selection
-is instead written under `wavelet_selected_vcc24` at `lambda=3e-2`; it is not
-extrapolated to retrospective cases. The reviewed GRE Ncc=24 native-R3x1
+is instead written under `wavelet_selected_vcc24` at `lambda=3e-2` when the
+tree is unwhitened. A prewhitened VCC24 tree, the standard MPRAGE default,
+writes `wavelet_selected_prewhitened_vcc24` at `lambda=4e-2`, the prewhitened
+native-R3x1 grid optimum. Neither value is extrapolated to retrospective
+cases; the prewhitened native-R3x3 optimum `4e-2` is not applied automatically
+(`4.5e-2` costs +0.34% NRMSE there). The reviewed GRE Ncc=24 native-R3x1
 selection is likewise written under `wavelet_selected_vcc24` at one shared
 `lambda=1.5e-2` across all echoes when the tree is unwhitened. A prewhitened
 VCC24 tree, the GRE default, writes `wavelet_selected_prewhitened_vcc24` at the
@@ -194,6 +211,8 @@ be copied into normal reconstruction commands:
 | Prewhitened GRE VCC24 noise-controlled sweep, alpha 0.6, pooled shared-lambda evaluation manifest | `adede4e8a85f0f02cc5145bdbb82b3dfb35d8ee872447bcfd28c69706a9336e1` |
 | Prewhitened GRE VCC24 noise-controlled sweep, alpha 0.6, pooled shared-lambda metric CSV | `94633e1808828b58d29a8751f75d30931ddf6611826614574f86cae905755a9e` |
 | Prewhitened GRE alpha 0.6 / 1.2 lambda-minima table | `57c87d00b782b3eae7ea735389f61aa934ca784e4eae8cd91ca6335ffa5beab7` |
+| Prewhitened MPRAGE VCC24 noise-controlled sweep, alpha 0.6, evaluation manifest used for the `4e-2` selection | `2490f2460b6bfdc58bc3176cd7276713a7710f881b657e676b1b99c05a14f5c6` |
+| Prewhitened MPRAGE VCC24 noise-controlled sweep, alpha 0.6, metric CSV | `3d609f1a09a32e47f0b05a03d0bf5db25bef2f50b624bace24fc99385b6f55d4` |
 | Corrected five-case MPRAGE selection manifest | `07cd8fe9f859ee125e76a338a30fcfc5e79c4c2f46ca9c43d5f454ec32ea90f6` |
 | Native-R3x3 logical mask on the reviewed `256 x 256` grid, residue `(1, 2)` | `36412ff8771b49c3f60b7b2d6ff766101a99334d73811c75d4b45571b2b536f3` |
 | Native-R3x3 MPRAGE selection manifest | `07fec1879821dcef6cd177766224f23930a0c556c96a28055a339c6530b6002d` |

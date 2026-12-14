@@ -40,6 +40,9 @@ MASK_BRANCH_PREFERENCE = (
     "rovir_optimal_wavelet",
     "rovir_fista_r0",
     "wavelet_selected_vcc24",
+    # A standard tree holds one whitening state, so at most one of the two
+    # selected VCC24 branches exists in a variant.
+    "wavelet_selected_prewhitened_vcc24",
     "wavelet_prewhitening_unvalidated",
     "wavelet_candidate",
     "wavelet_transferred_vcc12",
@@ -406,12 +409,16 @@ def _discover_collection_variants(root: Path, previous_manifest: dict | None = N
             {
                 "source_manifest": str(normal_manifest.relative_to(root)),
                 "source_manifest_sha256": sha256_file(normal_manifest),
+                "noise_prewhitening": _noise_prewhitening_summary(
+                    _load_json(normal_manifest)
+                ),
             }
             if normal_manifest.is_file()
             else {
                 "source_manifest": None,
                 "source_manifest_sha256": None,
                 "legacy_manifest_unavailable": True,
+                "noise_prewhitening": _noise_prewhitening_summary(None),
             }
         )
         variants.append(
@@ -476,6 +483,7 @@ def _discover_collection_variants(root: Path, previous_manifest: dict | None = N
                     "source": payload.get("source"),
                     "source_manifest": str(normal_manifest.relative_to(root)),
                     "source_manifest_sha256": sha256_file(normal_manifest),
+                    "noise_prewhitening": _noise_prewhitening_summary(payload),
                 },
             }
         )
@@ -664,6 +672,42 @@ def _validate_standard_run_manifests(
                 "prepared_manifest_sha256": request["prepared_manifest"]["sha256"],
             }
     return records
+
+
+def _noise_prewhitening_summary(
+    manifest: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Summarize the receive-noise whitening contract of one source tree.
+
+    Every branch of a source tree, including ``fista_r0``, inherits the
+    whitening state of its normal inputs, so the summary is recorded once per
+    collected variant rather than inferred from branch names.
+
+    Args:
+        manifest: Normal preparation manifest, or ``None`` when a historical
+            root-level tree has no manifest.
+
+    Returns:
+        Recorded status, applied flag, and requested mode. Manifests without a
+        ``noise_prewhitening`` record predate the feature and are reported as
+        legacy unwhitened sources.
+    """
+
+    record = None if manifest is None else manifest.get("noise_prewhitening")
+    if not isinstance(record, dict):
+        return {
+            "status": "legacy_unwhitened_source",
+            "applied": False,
+            "request_enabled": False,
+        }
+    request = record.get("request")
+    return {
+        "status": record.get("status"),
+        "applied": record.get("applied") is True,
+        "request_enabled": (
+            request.get("enabled") if isinstance(request, dict) else None
+        ),
+    }
 
 
 def _previous_variant_groups(manifest: dict[str, Any] | None) -> set[str]:

@@ -77,7 +77,9 @@ launching BART; if CSMs do not yet exist it stops before ecalib and requests a
 normal invocation that permits calibration. `--cpu-threads` accepts 1--8,
 default 8. Source-related
 flags (Ncc, prewhitening, ecalib crop and PSF processing) must match the reviewed
-normal preparation when reused. No new PCA/PSF fit is permitted by mismatch fallback.
+normal preparation when reused. Metal mode keeps prewhitening off by default,
+so a standard tree prepared with the prewhitened MPRAGE default needs an
+explicit `--noise-prewhitening`. No new PCA/PSF fit is permitted by mismatch fallback.
 When compatible historical PSF artifacts have a strict hash-bound accepted
 source, the existing artifact-preserving reuse policy is supported without a
 manual fitting override. Metadata records both the requested settings and the

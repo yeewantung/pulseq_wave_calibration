@@ -5,8 +5,10 @@ covers normal R3x1 and the retrospective native R3x2, LIN-low-resolution R3x2,
 and native R3x3 cases, through `sample_gre_normal_recon.sh`,
 `sample_gre_retro_lr_recon.sh`, `sample_gre_retro_r3x3_recon.sh`, the
 `prepare_gre_*.py` CLIs, and the `prepare_*gre*` Python APIs
-(`wave_retro_lr.gre.GRE_NOISE_PREWHITENING_DEFAULT`). MPRAGE stays opt-in until
-its prewhitened Wavelet reassessment exists, and TSE always whitens.
+(`wave_retro_lr.gre.GRE_NOISE_PREWHITENING_DEFAULT`). Standard MPRAGE
+reconstruction now whitens by default too (see
+[MPRAGE noise-prewhitening default](mprage_noise_prewhitening_default.md)), and
+TSE always whitens.
 
 ## What the default does
 
@@ -77,8 +79,11 @@ Retrospective reconstruction stays FISTA-r0 by default. An explicit
 `--reg-full` or `--wavelet-only` retrospective Wavelet branch uses `0.015` and
 keeps `wavelet_prewhitening_unvalidated` in a prewhitened tree. The prewhitened
 native-R3x3 Ncc=24 optimum is `0.0175`, where `0.015` costs +0.25% NRMSE. The
-prewhitened native-R3x2 and LIN-low-resolution-R3x2 sweeps are still pending,
-so no per-case value is applied.
+prewhitened native-R3x2 optimum is `0.015` (refined `0.0151`), and the
+LIN-low-resolution-R3x2 optimum is `0.01` (refined `0.0110`), where `0.015`
+costs +0.66%. No per-case value is applied. FISTA-r0 is 8-11% (native R3x2),
+5.5-8% (LIN-low-resolution R3x2) and 16-21% (native R3x3) worse per echo than
+these optima.
 
 ## Evidence
 

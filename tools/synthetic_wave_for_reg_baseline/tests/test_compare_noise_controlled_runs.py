@@ -93,6 +93,37 @@ def _make_run(
         _write_table(root / "evaluation" / directory / "metrics.csv", per_echo)
 
 
+def _make_single_volume_run(root: Path, optimum: float, echo_ids: tuple[str, ...] = ("echo-01",)) -> None:
+    """Create the per-volume tables of a fake single-volume (MPRAGE-like) run.
+
+    No ``*_shared_lambda`` table is written. Every curve is an exact parabola
+    in log(lambda) with its minimum at ``optimum``.
+
+    Args:
+        root: Run root to populate.
+        optimum: Lambda at which every curve is minimal.
+        echo_ids: Volume ids per case; more than one makes the table invalid
+            for the single-volume layout.
+    """
+
+    def value(lam: float) -> float:
+        """Return the synthetic metric at ``lam``."""
+        return 0.04 + 0.002 * (np.log(lam) - np.log(optimum)) ** 2
+
+    for directory, columns in (("coarse", ("nrmse_brain", "complex_nrmse_brain",
+                                           "complex_nrmse_brain_reference_noise_removed")),
+                               ("coarse_shared_noise_reference", ("nrmse_brain", "complex_nrmse_brain"))):
+        rows = []
+        for case_id in ("native_r3x1", "native_r3x3"):
+            for echo_id in echo_ids:
+                rows.append({"case_id": case_id, "echo_id": echo_id, "method": "fista_lambda0", "lambda": 0.0,
+                             **{column: LAMBDA0_VALUE * 2 for column in columns}})
+                for lam in LAMBDAS:
+                    rows.append({"case_id": case_id, "echo_id": echo_id, "method": "wavelet", "lambda": lam,
+                                 **{column: value(lam) for column in columns}})
+        _write_table(root / "evaluation" / directory / "metrics.csv", rows)
+
+
 class RefinedMinimumTest(unittest.TestCase):
     """Grid and log-parabola minimum location."""
 
@@ -255,6 +286,51 @@ class WriteComparisonTest(unittest.TestCase):
             _make_run(root, 0.01)
             with self.assertRaises(ValueError):
                 write_comparison([("same", root), ("same", root)], [root], "cmp", None, "Test sweep")
+
+
+class SingleVolumeLayoutTest(unittest.TestCase):
+    """Runs without pooled tables (one volume per case, as in MPRAGE)."""
+
+    def test_single_volume_runs_are_compared(self) -> None:
+        """Per-volume tables give single_volume minima, figures and a layout record."""
+        with tempfile.TemporaryDirectory() as scratch:
+            first, second = Path(scratch) / "run_a", Path(scratch) / "run_b"
+            _make_single_volume_run(first, 0.013)
+            _make_single_volume_run(second, 0.021)
+            minima = write_comparison([("alpha 0.6", first), ("alpha 1.2", second)], [first, second],
+                                      "alpha_comparison", 0.03, "Test MPRAGE sweep")
+
+            self.assertEqual({row["pooling"] for row in minima}, {"single_volume"})
+            # Three primary metrics and two shared-noise metrics per case and run.
+            self.assertEqual(len(minima), 2 * 2 * (3 + 2))
+            for row in minima:
+                self.assertAlmostEqual(row["refined_argmin"], 0.013 if row["run"] == "alpha 0.6" else 0.021,
+                                       places=8)
+                self.assertIsNotNone(row["lambda0_relative_penalty"])
+            manifest = json.loads((first / "evaluation/alpha_comparison/comparison_manifest.json").read_text())
+            self.assertEqual(manifest["table_layout"], "single_volume")
+            self.assertEqual(set(manifest["inputs"]["alpha 0.6"]["coarse"]["primary"]), {"per_volume"})
+            self.assertTrue((second / "figures/alpha_comparison/lambda_nrmse_curves.png").is_file())
+
+    def test_several_volumes_without_pooled_table_are_rejected(self) -> None:
+        """A two-echo run without pooled tables cannot pass as single-volume."""
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch) / "run"
+            _make_single_volume_run(root, 0.02, echo_ids=("echo-01", "echo-02"))
+            with self.assertRaises(ValueError):
+                write_comparison([("alpha 0.6", root)], [root], "cmp", None, "Test")
+            self.assertFalse((root / "evaluation/cmp").exists())
+
+    def test_mixed_layouts_are_rejected(self) -> None:
+        """A pooled (GRE-like) run and a single-volume run are not compared together."""
+        with tempfile.TemporaryDirectory() as scratch:
+            pooled_root, volume_root = Path(scratch) / "gre", Path(scratch) / "mprage"
+            _make_run(pooled_root, 0.015)
+            _make_single_volume_run(volume_root, 0.04)
+            with self.assertRaises(ValueError):
+                write_comparison([("gre", pooled_root), ("mprage", volume_root)], [pooled_root], "cmp", None,
+                                 "Test")
+            self.assertFalse((pooled_root / "evaluation/cmp").exists())
 
 
 if __name__ == "__main__":

@@ -20,7 +20,11 @@ The Python layer must use a pyMapVBVD build that exposes populated Siemens
 noise-adjust acquisitions as `measurement["noise"]` and supports
 `noise.unsorted()`. Prewhitening does not depend on a BART whitening command;
 Python estimates the physical-coil covariance and writes the exact transform
-identity before BART ecalib or Wave reconstruction starts.
+identity before BART ecalib or Wave reconstruction starts. GRE and MPRAGE
+standard preparation use this path by default (`--no-noise-prewhitening`
+selects the legacy unwhitened contract); MPRAGE ROVir, metal, and custom-CSM
+modes use it only with `--noise-prewhitening`. A TWIX without a noise-adjust
+acquisition is recorded as `not_applied_no_noise_scan` rather than failing.
 
 Optional MPRAGE N4 postprocessing requires the ANTs
 `N4BiasFieldCorrection` executable on `PATH`. It is deliberately not a Python

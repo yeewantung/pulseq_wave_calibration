@@ -19,7 +19,9 @@ imply parameter transferability.
 
 | Study contract | Case | Method | Selected lambda | Status and authority |
 | --- | --- | --- | ---: | --- |
-| Standard-PCA MPRAGE, Ncc=24, no noise prewhitening | native R3x1 | Wavelet | `3e-2` | User-reviewed reassessment on the 2026-08-21 dataset; current measured MPRAGE VCC24 normal default |
+| Standard-PCA MPRAGE, Ncc=24, noise-prewhitened; noise-controlled recorrupted split, alpha 0.6 | native R3x1 | Wavelet | `4e-2` | Recorded 2026-12-14 at the user's request from the grid optimum of brain complex NRMSE with reference noise removed (refined `0.0390`; magnitude metric `0.0307`); current measured MPRAGE VCC24 normal default, branch `wavelet_selected_prewhitened_vcc24`; the unwhitened `3e-2` costs +0.89% here |
+| Standard-PCA MPRAGE, Ncc=24, noise-prewhitened; noise-controlled recorrupted split, alpha 0.6 | native R3x3 | Wavelet | `4e-2` | Recorded 2026-12-14 at the user's request from the same metric's grid optimum (refined `0.0401`; magnitude metric `0.0330`); measured retrospective R3x3 Wavelet keeps `4.5e-2`, which costs +0.34% here; FISTA-r0 costs +27% |
+| Standard-PCA MPRAGE, Ncc=24, no noise prewhitening (legacy unwhitened contract) | native R3x1 | Wavelet | `3e-2` | User-reviewed reassessment on the 2026-08-21 dataset with a shared-noise reference; measured MPRAGE VCC24 normal value for unwhitened trees (`--no-noise-prewhitening`, branch `wavelet_selected_vcc24`) |
 | Standard-PCA two-echo GRE, Ncc=24, noise-prewhitened; noise-controlled recorrupted split, alpha 0.6 | native R3x1, one shared value across echoes | Wavelet | `1.5e-2` | Recorded 2026-12-14 at the user's request from the grid optimum of pooled complex brain NRMSE with reference noise removed (refined `0.0151`; magnitude metric `0.0142`); current measured GRE VCC24 normal default, branch `wavelet_selected_prewhitened_vcc24` |
 | Standard-PCA two-echo GRE, Ncc=24, noise-prewhitened; noise-controlled recorrupted split, alpha 0.6 | native R3x3, one shared value across echoes | Wavelet | `1.75e-2` | Recorded 2026-12-14 at the user's request from the same metric's grid optimum (refined `0.0173`; magnitude metric `0.0162`); measured retrospective Wavelet keeps the shared `1.5e-2`, which costs +0.25% pooled NRMSE here, and the retrospective default remains FISTA-r0 |
 | Standard-PCA two-echo GRE, Ncc=24, noise-prewhitened; noise-controlled recorrupted split, alpha 0.6 | native R3x2, one shared value across echoes | Wavelet | `1.5e-2` | Measured 2026-12-14 in the user-requested R3x2 case extension (same noise split, operator, maps, references, and mask as R3x1/R3x3); grid optimum of the same metric (refined `0.0151`; magnitude metric `0.0142`), equal to the native-R3x1 value; the retrospective default remains FISTA-r0, which costs +11.2%/+7.9% (echo 1/2) over the per-echo optimum |
@@ -41,6 +43,20 @@ imply parameter transferability.
 
 ## Hash-bound authorities
 
+- The prewhitened MPRAGE Ncc=24 alpha-0.6 selection has evaluation-manifest
+  SHA-256
+  `2490f2460b6bfdc58bc3176cd7276713a7710f881b657e676b1b99c05a14f5c6`
+  and metric-CSV SHA-256
+  `3d609f1a09a32e47f0b05a03d0bf5db25bef2f50b624bace24fc99385b6f55d4`.
+  The alpha-1.2 higher-noise check, which is not a selection, has
+  evaluation-manifest SHA-256
+  `96a0145b1c58ccedf7473ffd6afad969cd30f6560c194d20dddb21812d15c8d7`
+  and metric-CSV SHA-256
+  `b417f34dc8c0817ed1b9937d4dc30906011814fc705a28eb9a34ab8f86514c8b`.
+  Their alpha comparison has lambda-minima CSV SHA-256
+  `cea95a22ebf3f02938dd2f65e07acd2dc125eeec5ca4263917554066e3428616`
+  and comparison-manifest SHA-256
+  `fdb814ffaa3ee12441792cd3bfc4e10c446c7c8a6adfa78655249851e6951ee9`.
 - The unwhitened MPRAGE Ncc=24 reassessment has metrics-provenance SHA-256
   `f4f199eae91077b25f742249912da4800a57198b4d742ce5847e01dceb601b78`
   and metric-CSV SHA-256
@@ -99,9 +115,11 @@ default merely because one metric has a numerical leader:
 - MPRAGE and GRE retrospective VCC24 Wavelet values remain transferred unless
   a geometry-specific review says otherwise; their normal defaults do not
   establish retrospective optima; and
-- the noise-prewhitened MPRAGE reassessment is pending, so MPRAGE keeps its
-  unwhitened `3e-2` and measured MPRAGE prewhitening stays opt-in. No
-  unwhitened value may be relabeled as the prewhitened optimum;
+- the alpha-1.2 prewhitened MPRAGE run is a higher-noise check, not a
+  selection. Its complex optima (`0.0570` R3x1, `0.0580` R3x3) are 1.45 times
+  the alpha-0.6 optima, against a predicted 1.34. Its shared-noise reference
+  biased the alpha-0.6 R3x1 optimum low by 40% (`0.0234`). No unwhitened value
+  may be relabeled as the prewhitened optimum;
 - the retrospective prewhitened GRE Wavelet branches still use the shared
   `1.5e-2`, and the retrospective default is still FISTA-r0. The measured
   R3x2 and R3x3 optima above show that FISTA-r0 costs 5-21% per echo; any

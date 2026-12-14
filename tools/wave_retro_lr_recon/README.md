@@ -66,10 +66,15 @@ retrospective reconstruction defaults to FISTA-only, and `--reg-full` requests
 both branches.
 
 MPRAGE additionally supports canonical ROVir reconstruction and opt-in
-`--n4-bias-correction`. Experimental noise prewhitening is available only when
-explicitly requested and remains disabled by default. GRE supports the same
-count-specific standard reconstruction profiles but intentionally excludes
-ROVir and N4. The single `OUTPUT_ROOT/nifti_collection/` keeps complete `vccN`
+`--n4-bias-correction`. MPRAGE and GRE standard reconstruction prewhiten by
+default; `--no-noise-prewhitening` selects the legacy unwhitened contract and
+is required to resume an `OUTPUT_ROOT/vccN` tree prepared without whitening
+(see [MPRAGE noise-prewhitening default](docs/mprage_noise_prewhitening_default.md)
+and [GRE noise-prewhitening default](docs/gre_noise_prewhitening_default.md)).
+MPRAGE ROVir, metal, and custom-CSM modes keep prewhitening off unless
+`--noise-prewhitening` is given.
+GRE supports the same count-specific standard reconstruction profiles but
+intentionally excludes ROVir and N4. The single `OUTPUT_ROOT/nifti_collection/` keeps complete `vccN`
 and MPRAGE ROVir variants additive.
 
 Wave-TSE has its own defaults: 20 virtual coils, ESPIRiT crop 0.8 and
@@ -158,9 +163,20 @@ scripts/sample_mprage_normal_recon.sh \
     /path/to/matching_wave_mprage.seq
 ```
 
-The default MPRAGE normal run performs one BART `ecalib` with crop `0.6` and
-uses the Wavelet-only profile for R3x1. At the default Ncc=24 it reconstructs
-`wavelet_selected_vcc24` with the reviewed `lambda=3e-2`. Use `--reg-full` to
+The default MPRAGE normal run whitens receive noise with the TWIX noise-adjust
+scan, performs one BART `ecalib` with crop `0.6`, and uses the Wavelet-only
+profile for R3x1. At the default Ncc=24 it reconstructs
+`wavelet_selected_prewhitened_vcc24` at `lambda=4e-2`, the native-R3x1 grid
+optimum of the prewhitened noise-controlled sweep; other prewhitened counts
+write `wavelet_prewhitening_unvalidated` at the transferred `3.5e-2`.
+`--no-noise-prewhitening` selects the legacy unwhitened contract with the
+legacy branches `wavelet_selected_vcc24` (Ncc=24, reviewed `lambda=3e-2`) and
+`wavelet_transferred_vcc12`. One `OUTPUT_ROOT/vccN` tree holds one whitening
+state and a mismatched request is refused before any read or write, so resume
+an old unwhitened tree with `--no-noise-prewhitening` on the normal,
+retrospective, and R3x3 commands alike, or use a new output root. See
+[MPRAGE noise-prewhitening default](docs/mprage_noise_prewhitening_default.md).
+Use `--reg-full` to
 add the unregularized `fista_r0` control or `--fista-only` for that control
 alone. R1 requires `--fista-only`. The crop, Ncc, and R3 Wavelet lambda can be
 overridden explicitly:
@@ -306,7 +322,11 @@ available through `--wavelet-only` or `--reg-full`:
 
 These values come from the corrected pure-image-lattice synthetic rerun and
 explicit visual/metric review. The selection remains hash-bound in its source
-manifest; historical ACS-union selections are not carried forward.
+manifest; historical ACS-union selections are not carried forward. In
+prewhitened trees, the default, the same values are written under
+`wavelet_prewhitening_unvalidated`: no prewhitened native-R3x2 or LR-Y-R3x2
+MPRAGE sweep exists, and the prewhitened native-R3x3 optimum `4e-2` is not
+applied automatically (`4.5e-2` costs +0.34% NRMSE there).
 
 Measured-Wave LR k-space is created by direct centered LIN/PAR cropping,
 preserving the measured LIN residue and selecting factor two on PAR. It does
@@ -356,7 +376,8 @@ case manifest. For the reviewed synthetic `256 x 256` grid with residue
 PSF and CSM without changing geometry, keeps
 calibration k-space separate, and writes only
 `retro/native_r3x3/{bart_inputs,bart_output,nifti}`. The two reconstruction
-branches are FISTA-r0 and the explicitly reviewed Wavelet lambda `4.5e-2`.
+branches are FISTA-r0 and the explicitly reviewed Wavelet lambda `4.5e-2`
+(named `wavelet_prewhitening_unvalidated` in prewhitened trees).
 CPU remains the default and `-g` selects GPU BART.
 
 Automatic `sine-line` PSF coefficient processing is already the default, so
@@ -478,8 +499,8 @@ OUTPUT_ROOT/
 ```
 
 Here `<branch>` and `<case>` are discovered from the populated source tree;
-standard examples include `fista_r0`, `wavelet_selected_vcc24`,
-`wavelet_transferred_vcc12`, the reduced default cases, and explicitly
+standard examples include `fista_r0`, `wavelet_selected_prewhitened_vcc24`,
+`wavelet_selected_vcc24`, `wavelet_transferred_vcc12`, the reduced default cases, and explicitly
 requested legacy-compatible LR cases.
 
 For an explicitly finalized archive, source NIfTI/JSON pairs may be removed
@@ -566,18 +587,33 @@ scripts/sample_gre_normal_recon.sh \
     -g
 ```
 
-Omit `-g` for CPU BART Wave. At the default Ncc=24, every echo is reconstructed
-independently only in `wavelet_selected_vcc24` at the reviewed shared lambda
-`0.015`. Use `--reg-full` to add `fista_r0` (`-w -f -r 0`) or
-`--fista-only` for the control alone. Counts other than 24 retain the same
-numeric value as an explicitly labeled `wavelet_transferred_vcc12` branch.
-There is no joint-echo or inferred LLR reconstruction.
+Omit `-g` for CPU BART Wave. Preparation whitens the receive noise by default
+with the TWIX noise-adjust scan. At the default Ncc=24, every echo is
+reconstructed independently only in `wavelet_selected_prewhitened_vcc24` at the
+shared lambda `0.015`; counts other than 24 use the same value as
+`wavelet_prewhitening_unvalidated`. Use `--reg-full` to add `fista_r0`
+(`-w -f -r 0`) or `--fista-only` for the control alone. There is no joint-echo
+or inferred LLR reconstruction.
+
+`--no-noise-prewhitening` selects the legacy unwhitened contract with the
+legacy branch names `wavelet_selected_vcc24` (Ncc=24) and
+`wavelet_transferred_vcc12` (other counts), also at `0.015`. A TWIX without a
+noise-adjust acquisition records `not_applied_no_noise_scan` and uses the
+unwhitened-contract names. One `OUTPUT_ROOT/vccN` tree holds one whitening
+state: a tree prepared under the other contract is refused before any read or
+write, so resume an old unwhitened tree with `--no-noise-prewhitening` or use a
+new output root. See [GRE noise-prewhitening default](docs/gre_noise_prewhitening_default.md).
 
 An explicit `--wavelet-lambda VALUE` override is applied identically to every
 echo and written under `wavelet_candidate`; it does not replace or relabel the
-reviewed branch. The Ncc=24 decision used magnitude, phase, inter-echo scaling,
-and delta-B0 metrics plus fixed-window magnitude review. The shared-lambda
-evaluation-manifest and CSV SHA-256 values are
+reviewed branch. The prewhitened Ncc=24 value `0.015` is the grid optimum
+(refined `0.0151`) of pooled complex brain NRMSE against an independent
+recorrupted-split reference; its evaluation-manifest and CSV SHA-256 values are
+`adede4e8a85f0f02cc5145bdbb82b3dfb35d8ee872447bcfd28c69706a9336e1`
+and `94633e1808828b58d29a8751f75d30931ddf6611826614574f86cae905755a9e`.
+The legacy unwhitened Ncc=24 decision used magnitude, phase, inter-echo
+scaling, and delta-B0 metrics plus fixed-window magnitude review; its
+shared-lambda evaluation-manifest and CSV SHA-256 values are
 `fecbac4b66c6ba3b6d8723e4e47cc67bb2e40ead6bf88a9cc509914c111544f6`
 and `bbcd3dc2245d4a309b4550bb60b099294b7ba350525ecbef66d089c9642ab656`.
 
@@ -602,7 +638,11 @@ scripts/sample_gre_retro_lr_recon.sh \
 
 This creates three retrospective cases using FISTA-r0 by default. If
 `--wavelet-only` or `--reg-full` is requested, every echo uses the same shared
-transferred `0.015` value:
+transferred `0.015` value. In prewhitened trees these Wavelet branches are named
+`wavelet_prewhitening_unvalidated`. The prewhitened synthetic optima are
+`0.015` for native R3x2, `0.01` for LIN-low-resolution R3x2 (`0.015` costs
++0.66%), and `0.0175` for native R3x3 (`0.015` costs +0.25%); FISTA-r0 is
+5-21% worse per echo than these optima. The cases are:
 
 | Case | Matrix | Construction |
 | --- | --- | --- |
@@ -658,7 +698,11 @@ scripts/sample_gre_nifti_collection.sh \
 Omit `--require-retro` to collect normal outputs plus any complete
 retrospective geometries already present. `--require-retro` remains compatible
 with legacy roots and accepts asymmetric complete branches, including the
-default VCC24 normal `wavelet_selected_vcc24` plus retrospective `fista_r0`.
+default VCC24 normal `wavelet_selected_prewhitened_vcc24` (or
+`wavelet_selected_vcc24` in unwhitened trees) plus retrospective `fista_r0`.
+Each `vccN` variant records its whitening contract in
+`source_contract.noise_prewhitening`; trees prepared before the field existed
+report `legacy_unwhitened_source`.
 Every included branch must contain a magnitude/phase NIfTI and JSON pair for every echo.
 Before copying, the script validates conversion manifests, echo
 times, canonical RAS geometry, shared-Wavelet provenance, and echo-specific

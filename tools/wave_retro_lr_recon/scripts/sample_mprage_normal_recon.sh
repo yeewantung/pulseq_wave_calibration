@@ -23,6 +23,8 @@ done
 usage() {
     echo "Custom CSM: append --custom-csm MANIFEST.json [--custom-prepare-only]; see docs/mprage_custom_csm.md."
     echo "Usage: $0 TWIX.dat OUTPUT_ROOT SEQUENCE.seq [--virtual-coils N] [--noise-prewhitening | --no-noise-prewhitening] [--n4-bias-correction] [--ecalib-crop VALUE] [--r3-lambda VALUE] [-g]"
+    echo "       (default: --noise-prewhitening; --no-noise-prewhitening selects the legacy unwhitened contract"
+    echo "        and is required to resume an OUTPUT_ROOT prepared without whitening)"
     echo "       [--reg-full | --wavelet-only | --fista-only] (default: --wavelet-only)"
     echo "       [--metal-csm-extrapolation [--metal-csm-config CASE.local.json] [--metal-prepare-only] [--cpu-threads 1..8]]"
     echo "       Metal mode: automatic raw/input preparation, optional manual ROI config, -g for BART; see docs/mprage_metal_csm.md."
@@ -42,12 +44,16 @@ VIRTUAL_COILS=24
 ECALIB_CROP="0.6"
 R3_LAMBDA_TRANSFERRED_VCC12="3.5e-2"
 R3_LAMBDA_SELECTED_VCC24="3e-2"
+# Prewhitened VCC24 native-R3x1 grid optimum of the noise-controlled synthetic
+# sweep (alpha 0.6, independent reference; refined 0.0390). The unwhitened
+# 3e-2 costs +0.89% brain complex NRMSE there.
+R3_LAMBDA_SELECTED_PREWHITENED_VCC24="4e-2"
 R3_LAMBDA="$R3_LAMBDA_TRANSFERRED_VCC12"
 R3_LAMBDA_EXPLICIT=false
 RECON_PROFILE="wavelet-only"
 PROFILE_EXPLICIT=false
 USE_GPU=false
-NOISE_PREWHITENING=false
+NOISE_PREWHITENING=true
 N4_BIAS_CORRECTION=false
 PSF_COEFFICIENT_PROCESSING="sine-line"
 PSF_FIT_KX_MIN=""
@@ -195,10 +201,10 @@ fi
 if [[ "$RECON_PROFILE" == "reg-full" || "$RECON_PROFILE" == "wavelet-only" ]]; then
     if [[ "$R3_LAMBDA_EXPLICIT" == true ]]; then
         run_branch wavelet_candidate wavelet "$R3_LAMBDA" BARTWaveMPRAGENormalWaveletCandidate
+    elif [[ "$PREWHITENING_APPLIED" == true && "$VIRTUAL_COILS" == 24 ]]; then
+        run_branch wavelet_selected_prewhitened_vcc24 wavelet "$R3_LAMBDA_SELECTED_PREWHITENED_VCC24" BARTWaveMPRAGENormalWaveletSelectedPrewhitenedVCC24
     elif [[ "$PREWHITENING_APPLIED" == true ]]; then
-        PREWHITENING_REFERENCE_LAMBDA="$R3_LAMBDA_TRANSFERRED_VCC12"
-        [[ "$VIRTUAL_COILS" == 24 ]] && PREWHITENING_REFERENCE_LAMBDA="$R3_LAMBDA_SELECTED_VCC24"
-        run_branch wavelet_prewhitening_unvalidated wavelet "$PREWHITENING_REFERENCE_LAMBDA" BARTWaveMPRAGENormalWaveletPrewhiteningUnvalidated
+        run_branch wavelet_prewhitening_unvalidated wavelet "$R3_LAMBDA_TRANSFERRED_VCC12" BARTWaveMPRAGENormalWaveletPrewhiteningUnvalidated
     elif [[ "$VIRTUAL_COILS" == 24 ]]; then
         run_branch wavelet_selected_vcc24 wavelet "$R3_LAMBDA_SELECTED_VCC24" BARTWaveMPRAGENormalWaveletSelectedVCC24
     else

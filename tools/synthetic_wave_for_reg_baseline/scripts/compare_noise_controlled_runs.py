@@ -1,7 +1,8 @@
 """Compare lambda-NRMSE curves of noise-controlled sweeps run at different alpha.
 
 The noise-controlled GRE sweep (`gre_synthetic_wave_sweep.py`, config format 4)
-writes one run per recorrupted-split alpha. Each run evaluates the same
+and the noise-controlled MPRAGE sweep (`mprage_noise_controlled_sweep.py`) write
+one run per recorrupted-split alpha. Each run evaluates the same
 reconstructions against the independent-noise reference (`primary`) and the
 historical shared-noise reference. This script reads the finished evaluation
 tables of several runs, plots NRMSE versus Wavelet lambda for every case and
@@ -18,6 +19,10 @@ STEM``, repeatable, default ``coarse``), relative to ROOT:
     evaluation/<STEM>_shared_noise_reference/metrics.csv
 Several stems combine the cases of a base sweep and of case extensions (for
 example ``coarse`` and ``coarse_r3x2_cases``); a case may occur in one stem only.
+Single-volume runs (MPRAGE) have no ``*_shared_lambda`` tables. Their curves come
+from the per-volume table, which must then hold exactly one volume per case, and
+their minima rows carry the pooling label ``single_volume``. All compared runs
+must share one table layout.
 
 Outputs per ``--output-root`` (``--name`` defaults to ``alpha_comparison``):
     figures/<name>/lambda_nrmse_curves.png             headline: unbiased complex metric
@@ -72,6 +77,17 @@ POOLED_METRICS = {
         "shared-noise": "global_complex_nrmse_brain",
         "label": "pooled complex NRMSE (brain)",
     },
+}
+# Table layouts: multi-echo runs (GRE) have pooled shared-lambda tables;
+# single-volume runs (MPRAGE) have only per-volume tables.
+POOLED_LAYOUT = "pooled"
+SINGLE_VOLUME_LAYOUT = "single_volume"
+# For a single-volume run the per-volume column equals the pooled quantity, so
+# its rows are relabelled with the pooled column names for the curves.
+SINGLE_VOLUME_POOLED_COLUMNS = {
+    "global_magnitude_nrmse_brain": "nrmse_brain",
+    "global_complex_nrmse_brain": "complex_nrmse_brain",
+    "global_complex_nrmse_brain_reference_noise_removed": "complex_nrmse_brain_reference_noise_removed",
 }
 # Per-echo metric columns; only the independent reference has a removable
 # reference-noise energy.
@@ -285,31 +301,88 @@ def run_tables(
     root: Path,
     stems: Sequence[str] = (DEFAULT_EVALUATION_STEM,),
 ) -> dict[str, dict[str, dict[str, Path]]]:
-    """Return the pooled and per-echo table paths of one run.
+    """Return the pooled and per-volume table paths of one run.
 
     Args:
         root: Run output root.
         stems: Evaluation stems to read, for example ``("coarse",)``.
 
     Returns:
-        ``{stem: {reference_kind: {"pooled": path, "per_volume": path}}}``.
+        ``{stem: {reference_kind: {"pooled": path, "per_volume": path}}}``;
+        the ``pooled`` entry is absent for a single-volume run.
 
     Raises:
-        FileNotFoundError: If any table is missing.
+        FileNotFoundError: If a per-volume table is missing.
+        ValueError: If pooled tables exist for only some stems or reference
+            kinds, so that the run has no single table layout.
     """
 
     tables: dict[str, dict[str, dict[str, Path]]] = {}
+    pooled_present: list[bool] = []
     for stem in validate_stems(stems):
         tables[stem] = {}
         for kind, (suffix, _) in REFERENCE_KINDS.items():
-            tables[stem][kind] = {
-                "pooled": root / "evaluation" / f"{stem}{suffix}_shared_lambda" / "metrics.csv",
-                "per_volume": root / "evaluation" / f"{stem}{suffix}" / "metrics.csv",
-            }
-            for path in tables[stem][kind].values():
-                if not path.is_file():
-                    raise FileNotFoundError(f"Missing evaluation table: {path}")
+            per_volume = root / "evaluation" / f"{stem}{suffix}" / "metrics.csv"
+            if not per_volume.is_file():
+                raise FileNotFoundError(f"Missing evaluation table: {per_volume}")
+            tables[stem][kind] = {"per_volume": per_volume}
+            pooled = root / "evaluation" / f"{stem}{suffix}_shared_lambda" / "metrics.csv"
+            pooled_present.append(pooled.is_file())
+            if pooled.is_file():
+                tables[stem][kind]["pooled"] = pooled
+    if any(pooled_present) and not all(pooled_present):
+        raise ValueError(f"Run {root} has pooled shared-lambda tables for only some stems or references.")
     return tables
+
+
+def table_layout(tables: dict[str, dict[str, dict[str, Path]]]) -> str:
+    """Return the table layout of one run.
+
+    Args:
+        tables: Table paths from :func:`run_tables`.
+
+    Returns:
+        :data:`POOLED_LAYOUT` when pooled tables exist, else
+        :data:`SINGLE_VOLUME_LAYOUT`.
+    """
+
+    first_kind = next(iter(next(iter(tables.values())).values()))
+    return POOLED_LAYOUT if "pooled" in first_kind else SINGLE_VOLUME_LAYOUT
+
+
+def single_volume_as_pooled(rows: Sequence[dict[str, str]], path: Path) -> list[dict[str, str]]:
+    """Relabel the rows of a single-volume table with the pooled column names.
+
+    With one volume per case the per-volume metric is the pooled metric, so
+    the curves and penalties can use the pooled code path unchanged.
+
+    Args:
+        rows: Rows of one per-volume ``metrics.csv``.
+        path: The table path, for error messages.
+
+    Returns:
+        Copies of the rows with the :data:`SINGLE_VOLUME_POOLED_COLUMNS`
+        pooled columns added.
+
+    Raises:
+        ValueError: If a case holds more than one volume (for example two
+            echoes without a pooled table).
+    """
+
+    volumes: dict[str, set[str]] = {}
+    for row in rows:
+        volumes.setdefault(row["case_id"], set()).add(row.get("echo_id", ""))
+    several = {case_id: sorted(ids) for case_id, ids in volumes.items() if len(ids) > 1}
+    if several:
+        raise ValueError(f"{path} has no pooled shared-lambda table but several volumes per case: {several}")
+    relabelled = []
+    for row in rows:
+        copy = dict(row)
+        for pooled_column, volume_column in SINGLE_VOLUME_POOLED_COLUMNS.items():
+            if volume_column in row:
+                copy[pooled_column] = row[volume_column]
+        relabelled.append(copy)
+    return relabelled
 
 
 def order_cases(case_ids: Sequence[str]) -> list[str]:
@@ -372,7 +445,10 @@ def collect_minima(
     """Read every run and compute pooled and per-echo minima.
 
     The cases of all stems are combined per run and reference kind; each case
-    must come from exactly one stem.
+    must come from exactly one stem. For single-volume runs the curves come
+    from the per-volume table (see :func:`single_volume_as_pooled`), every
+    per-volume metric is tabulated once with pooling ``single_volume``, and no
+    separate per-echo rows are written.
 
     Args:
         runs: ``(label, root)`` pairs.
@@ -385,12 +461,14 @@ def collect_minima(
         display order.
 
     Raises:
-        ValueError: If a case occurs in more than one stem.
+        ValueError: If a case occurs in more than one stem, or the runs do not
+            share one table layout.
     """
 
     pooled: dict[tuple[str, str], list[dict[str, str]]] = {}
     minima: list[dict[str, Any]] = []
     case_ids: list[str] = []
+    layout = shared_table_layout(runs, stems)
     for label, root in runs:
         tables = run_tables(root, stems)
         for kind in REFERENCE_KINDS:
@@ -399,19 +477,33 @@ def collect_minima(
             per_volume_by_stem: dict[str, list[dict[str, str]]] = {}
             combined: list[dict[str, str]] = []
             for stem, by_kind in tables.items():
-                rows = read_metrics(by_kind[kind]["pooled"])
+                per_volume_rows = read_metrics(by_kind[kind]["per_volume"])
+                if layout == POOLED_LAYOUT:
+                    rows = read_metrics(by_kind[kind]["pooled"])
+                else:
+                    rows = single_volume_as_pooled(per_volume_rows, by_kind[kind]["per_volume"])
                 for case_id in dict.fromkeys(row["case_id"] for row in rows):
                     if case_id in case_stem:
                         raise ValueError(f"Case {case_id} of run {label!r} occurs in evaluation stems "
                                          f"{case_stem[case_id]!r} and {stem!r}.")
                     case_stem[case_id] = stem
                 combined.extend(rows)
-                per_volume_by_stem[stem] = read_metrics(by_kind[kind]["per_volume"])
+                per_volume_by_stem[stem] = per_volume_rows
             pooled[(label, kind)] = combined
             if not case_ids:
                 case_ids = order_cases(list(case_stem))
             for case_id in order_cases(list(case_stem)):
                 stem = case_stem[case_id]
+                if layout == SINGLE_VOLUME_LAYOUT:
+                    # One volume: tabulate every per-volume metric once.
+                    rows = per_volume_by_stem[stem]
+                    for metric in PER_VOLUME_METRICS[kind]:
+                        lambdas, values = wavelet_curve(rows, case_id, metric)
+                        if lambdas.size:
+                            minima.append(_minimum_row(label, kind, stem, case_id, SINGLE_VOLUME_LAYOUT, metric,
+                                                       lambdas, values, previous_lambda,
+                                                       control_value(rows, case_id, metric)))
+                    continue
                 for metric in POOLED_METRICS.values():
                     lambdas, values = wavelet_curve(combined, case_id, metric[kind])
                     if lambdas.size:
@@ -429,6 +521,29 @@ def collect_minima(
                                                        lambdas, values, previous_lambda,
                                                        control_value(per_volume, case_id, metric, echo_id)))
     return minima, pooled, case_ids
+
+
+def shared_table_layout(
+    runs: Sequence[tuple[str, Path]],
+    stems: Sequence[str] = (DEFAULT_EVALUATION_STEM,),
+) -> str:
+    """Return the table layout shared by all runs.
+
+    Args:
+        runs: ``(label, root)`` pairs.
+        stems: Evaluation stems to read.
+
+    Returns:
+        :data:`POOLED_LAYOUT` or :data:`SINGLE_VOLUME_LAYOUT`.
+
+    Raises:
+        ValueError: If the runs mix layouts (for example GRE and MPRAGE).
+    """
+
+    layouts = {label: table_layout(run_tables(root, stems)) for label, root in runs}
+    if len(set(layouts.values())) != 1:
+        raise ValueError(f"Runs mix pooled and single-volume table layouts: {layouts}")
+    return next(iter(layouts.values()))
 
 
 def focused_panels(case_ids: Sequence[str]) -> list[list[tuple[str, str, str]]]:
@@ -473,6 +588,7 @@ def plot_curves(
     previous_lambda: float | None,
     title: str,
     path: Path,
+    single_volume: bool = False,
 ) -> None:
     """Plot pooled NRMSE versus lambda on a grid of panels.
 
@@ -487,6 +603,7 @@ def plot_curves(
         previous_lambda: Optional earlier choice drawn as a dashed reference.
         title: Figure title.
         path: PNG path to write.
+        single_volume: Label the metrics as single-volume (no echo pooling).
 
     Raises:
         ValueError: If more runs are given than fixed series styles exist.
@@ -531,12 +648,12 @@ def plot_curves(
             axis.set_axisbelow(True)
             for spine in ("top", "right"):
                 axis.spines[spine].set_visible(False)
-            metric_label = metric["label"]
+            metric_label = metric["label"].removeprefix("pooled ") if single_volume else metric["label"]
             if metric[kind].endswith("reference_noise_removed"):
                 metric_label += ", reference noise removed"
             axis.set_title(f"{case_id} | {REFERENCE_KINDS[kind][1]}\n{metric_label}", fontsize=9.5)
             if row_index == n_rows - 1:
-                axis.set_xlabel("Wavelet lambda (shared across echoes)")
+                axis.set_xlabel("Wavelet lambda" if single_volume else "Wavelet lambda (shared across echoes)")
         for column_index in range(len(panel_row), n_columns):
             axes[row_index, column_index].set_visible(False)
     axes[0, 0].legend(title="test noise", fontsize=9, frameon=False)
@@ -607,6 +724,7 @@ def write_comparison(
         if directory.exists():
             raise FileExistsError(f"Refusing to overwrite existing output: {directory}")
 
+    layout = shared_table_layout(runs, stems)
     minima, pooled, case_ids = collect_minima(runs, stems, previous_lambda)
     if not minima:
         raise ValueError("No Wavelet curves were found in the evaluation tables.")
@@ -619,9 +737,11 @@ def write_comparison(
     }
     with tempfile.TemporaryDirectory() as scratch:
         staging = Path(scratch)
-        plot_curves(runs, pooled, focused_panels(case_ids), previous_lambda, title, staging / FIGURE_NAME)
+        single_volume = layout == SINGLE_VOLUME_LAYOUT
+        plot_curves(runs, pooled, focused_panels(case_ids), previous_lambda, title, staging / FIGURE_NAME,
+                    single_volume)
         plot_curves(runs, pooled, all_panels(case_ids), previous_lambda, title,
-                    staging / ALL_PANELS_FIGURE_NAME)
+                    staging / ALL_PANELS_FIGURE_NAME, single_volume)
         (staging / "lambda_minima.json").write_text(json.dumps(minima, indent=2) + "\n", encoding="utf-8")
         with (staging / "lambda_minima.csv").open("w", encoding="utf-8", newline="") as stream:
             writer = csv.DictWriter(stream, fieldnames=list(minima[0]))
@@ -637,6 +757,7 @@ def write_comparison(
             "tool_git_revision": _git_revision(),
             "runs": [{"label": label, "root": str(root)} for label, root in runs],
             "evaluation_stems": stems,
+            "table_layout": layout,
             "case_order": case_ids,
             "inputs": inputs,
             "previous_lambda": previous_lambda,
@@ -685,7 +806,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     stems = args.evaluation_stem or [DEFAULT_EVALUATION_STEM]
     minima = write_comparison(runs, args.output_root, args.name, args.previous_lambda, args.title, stems)
     for row in minima:
-        if row["pooling"] == "pooled":
+        if row["pooling"] in (POOLED_LAYOUT, SINGLE_VOLUME_LAYOUT):
             penalty = row["previous_lambda_relative_penalty"]
             print(f"{row['run']:>10} {row['reference']:>12} {row['case_id']:>24} {row['metric']:<52} "
                   f"grid {row['grid_argmin']:.4g} refined {row['refined_argmin']:.4g}"

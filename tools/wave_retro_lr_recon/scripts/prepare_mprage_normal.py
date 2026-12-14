@@ -11,7 +11,10 @@ from typing import Sequence
 TOOL_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(TOOL_ROOT))
 
-from wave_retro_lr.mprage import prepare_normal_mprage  # noqa: E402
+from wave_retro_lr.mprage import (  # noqa: E402
+    MPRAGE_NOISE_PREWHITENING_DEFAULT,
+    prepare_normal_mprage,
+)
 from wave_retro_lr.standard import DEFAULT_VIRTUAL_COILS  # noqa: E402
 
 
@@ -39,12 +42,22 @@ def main(argv: Sequence[str] | None = None) -> int:
         psf_fit_z_max=args.psf_fit_z_max,
         noise_prewhitening=args.noise_prewhitening,
         reuse=True,
+        standard_prewhitening_contract=True,
     )
     return 0
 
 
-def _parser() -> argparse.ArgumentParser:
+def _parser(
+    *, noise_prewhitening_default: bool = MPRAGE_NOISE_PREWHITENING_DEFAULT
+) -> argparse.ArgumentParser:
     """Build the TWIX, output-root, and sequence command-line interface.
+
+    Args:
+        noise_prewhitening_default: Whitening request when neither whitening
+            flag is given. Standard preparation uses
+            ``MPRAGE_NOISE_PREWHITENING_DEFAULT``. The metal and custom-CSM
+            dispatchers extend this parser and pass ``False`` to keep their
+            legacy unwhitened default.
 
     Returns:
         Configured argument parser for normal MPRAGE input preparation.
@@ -66,15 +79,21 @@ def _parser() -> argparse.ArgumentParser:
         "--noise-prewhitening",
         dest="noise_prewhitening",
         action="store_true",
-        default=False,
-        help="Explicitly enable experimental TWIX noise-scan prewhitening.",
+        default=bool(noise_prewhitening_default),
+        help=(
+            "Whiten receive noise with the TWIX noise-adjust scan before "
+            "coil compression; standard preparation does this by default."
+        ),
     )
     prewhitening.add_argument(
         "-no-noise-prewhitening",
         "--no-noise-prewhitening",
         dest="noise_prewhitening",
         action="store_false",
-        help="Explicitly retain the current no-prewhitening default.",
+        help=(
+            "Select the legacy unwhitened contract, for example to resume an "
+            "OUTPUT_ROOT/vccN tree prepared before whitening became the default."
+        ),
     )
     parser.add_argument(
         "--psf-coefficient-processing",

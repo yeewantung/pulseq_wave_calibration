@@ -61,9 +61,11 @@ configuration file.
 ROVir writes only below `normal/rovir/` and leaves the standard normal branch
 unchanged.
 
-ROVir shares the same default-off noise-prewhitening policy as standard PCA but
-keeps its virtual-coil transform independent. Pass `--noise-prewhitening` to
-explicitly enable the experimental path. If its bound standard source
+ROVir keeps noise prewhitening off by default, unlike standard MPRAGE PCA
+preparation (see [MPRAGE noise-prewhitening default](mprage_noise_prewhitening_default.md)),
+and keeps its virtual-coil transform independent. Pass `--noise-prewhitening`
+to explicitly enable the experimental path; this is required to bind a
+standard `vccN` source prepared with the prewhitened default. If its bound standard source
 records an applied whitening matrix, ROVir hash-validates and applies that
 exact physical-coil transform to both ACS and image data before the ROVir
 projection. A ROVir-only source anchor estimates and records the same contract

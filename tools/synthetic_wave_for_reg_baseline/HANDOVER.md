@@ -39,13 +39,16 @@ Status on 2026-12-14:
   LIN-low-resolution R3x2 has `1e-2` (`1.5e-2` costs +0.66%). FISTA-r0, the
   retrospective default, costs 5-11% per echo at R3x2 and 16-21% at R3x3;
   changing that default is the user's decision.
-- The MPRAGE prewhitened sweep contract and reassessment are pending, so
-  measured MPRAGE prewhitening stays opt-in. Use the recorrupted-split design
-  for MPRAGE too: in the GRE runs, a shared-noise reference biased lambda low
-  by 24-30% at R3x1.
+- MPRAGE is done. The prewhitened noise-controlled MPRAGE sweep
+  (`docs/synthetic_mprage_noise_controlled_sweep.md`, same recorrupted-split
+  design, alpha 0.6 primary and alpha 1.2 check) gives Wavelet `4e-2` at both
+  native R3x1 (refined `0.0390`) and native R3x3 (refined `0.0401`). The
+  unwhitened `3e-2` costs +0.89% at R3x1. Measured MPRAGE standard preparation
+  whitens by default and uses `4e-2` as `wavelet_selected_prewhitened_vcc24`;
+  `--no-noise-prewhitening` keeps the legacy contract. See
+  `../wave_retro_lr_recon/docs/mprage_noise_prewhitening_default.md`.
 
-The original ordered plan follows. Items 1-4 are complete for GRE and still
-open for MPRAGE.
+The original ordered plan follows. Items 1-4 are complete for GRE and MPRAGE.
 
 Continue this work in a fresh session. Begin read-only and do not run a
 production reconstruction or create an output root until the user confirms
@@ -65,9 +68,8 @@ This user-authorized task supersedes the repository/output cleanup listed as
 the immediate work in Sections 12-13 of `EXPERIMENT_PLAN.md`. Cleanup remains
 deferred; the earlier completed experiments and their decisions remain frozen.
 
-Measured GRE standard launchers prewhiten by default. Measured MPRAGE
-launchers keep it disabled, so an MPRAGE experiment must request
-`--noise-prewhitening` explicitly. Absence of a
+Measured GRE and MPRAGE standard launchers prewhiten by default;
+`--no-noise-prewhitening` selects the legacy unwhitened contract. Absence of a
 real `MDH_NOISEADJSCAN` is a recorded no-op fallback; an empirically already
 white scan is also a recorded no-op. A populated but malformed, non-finite,
 undersampled, singular, ambiguous, or coil-count-mismatched noise scan is a
@@ -129,9 +131,8 @@ Core implementation and existing integration:
 - `../wave_retro_lr_recon/scripts/prepare_mprage_normal.py` and
   `prepare_gre_normal.py`: preparation CLIs; and
 - `../wave_retro_lr_recon/scripts/sample_mprage_normal_recon.sh` and
-  `sample_gre_normal_recon.sh`: user launchers. MPRAGE whitening is an
-  explicit opt-in, and GRE whitening is the default with a
-  `--no-noise-prewhitening` opt-out.
+  `sample_gre_normal_recon.sh`: user launchers. MPRAGE and GRE whitening are
+  the default with a `--no-noise-prewhitening` opt-out.
 
 Focused standard-path tests:
 

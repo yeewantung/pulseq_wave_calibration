@@ -57,6 +57,7 @@ from .noise_prewhitening import (
     persist_noise_prewhitening,
     prepare_noise_prewhitening,
     prewhitening_request_matches,
+    recorded_prewhitening_request,
 )
 from .standard import (
     DEFAULT_VIRTUAL_COILS,
@@ -85,6 +86,14 @@ R3X3_WAVELET_LAMBDA = 0.045
 R3X3_SELECTION_MANIFEST_SHA256 = (
     "07fec1879821dcef6cd177766224f23930a0c556c96a28055a339c6530b6002d"
 )
+# Standard measured MPRAGE preparation (scripts/prepare_mprage_*.py and the
+# sample_mprage_*_recon.sh launchers) whitens receive noise with the TWIX
+# noise-adjust scan unless --no-noise-prewhitening selects the legacy
+# unwhitened contract. Those CLIs pass standard_prewhitening_contract=True.
+# The Python preparation APIs keep noise_prewhitening=False and the lenient
+# legacy reuse contract by default because the metal and custom-CSM pipelines
+# share them with unchanged defaults.
+MPRAGE_NOISE_PREWHITENING_DEFAULT = True
 NORMAL_REUSE_ATTESTATION_NAME = "NORMAL_INPUT_REUSE_ATTESTATION.json"
 LEGACY_PSF_IMPLEMENTATION_PATHS = (
     "external/wave-mprage/recon/recon_wave_mprage_from_twix_integrated_nifti.py",
@@ -1834,6 +1843,61 @@ def _write_spatial_region_rejection_diagnostics(
     return plot_path, json_path
 
 
+def _require_mprage_prewhitening_request(
+    manifest: Mapping[str, Any], *, enabled: bool, tree: Path
+) -> None:
+    """Refuse to reuse an MPRAGE tree prepared under the other whitening contract.
+
+    This is the standard-CLI contract (``standard_prewhitening_contract``). One
+    ``vccN`` tree holds exactly one whitening state: its prepared inputs, CSM,
+    and every reconstruction branch derive from them. Whitened and unwhitened
+    products are therefore never mixed in one tree. Unlike the lenient legacy
+    matcher, a manifest without a ``noise_prewhitening`` record counts as
+    unwhitened.
+
+    Args:
+        manifest: Existing normal MPRAGE preparation manifest.
+        enabled: Requested automatic-prewhitening mode.
+        tree: Standard ``OUTPUT_ROOT/vccN`` tree containing the manifest.
+
+    Returns:
+        None when the recorded and requested modes agree.
+
+    Raises:
+        ValueError: If the record is malformed or the modes differ. The message
+            names the flag that resumes the existing tree and recommends a new
+            output root for the other contract.
+    """
+
+    try:
+        recorded = recorded_prewhitening_request(manifest)
+    except ValueError as exc:
+        raise ValueError(f"{exc} Tree: {tree}") from exc
+    if recorded is bool(enabled):
+        return
+    if enabled:
+        record = manifest.get("noise_prewhitening")
+        status = (
+            record.get("status", "unknown")
+            if isinstance(record, Mapping)
+            else "legacy_unwhitened_source (no noise_prewhitening record)"
+        )
+        raise ValueError(
+            f"Existing MPRAGE inputs in {tree} were prepared without noise "
+            f"prewhitening (status: {status}). Standard MPRAGE preparation now "
+            "prewhitens by default and never mixes whitened and unwhitened "
+            "products in one tree. Pass --no-noise-prewhitening to resume or "
+            "reuse this tree under its unwhitened contract, or choose a new "
+            "OUTPUT_ROOT for the prewhitened default."
+        )
+    raise ValueError(
+        f"Existing MPRAGE inputs in {tree} were prepared with noise "
+        "prewhitening, so --no-noise-prewhitening cannot reuse them. Omit "
+        "--no-noise-prewhitening to resume this tree, or choose a new "
+        "OUTPUT_ROOT for an unwhitened reconstruction."
+    )
+
+
 def _native_manifest_matches(
     manifest: Mapping[str, Any],
     twix_path: Path,
@@ -2286,6 +2350,7 @@ def prepare_normal_mprage(
     reuse: bool = True,
     allow_legacy_artifact_reuse: bool = False,
     accepted_psf_inputs: str | Path | None = None,
+    standard_prewhitening_contract: bool = False,
 ) -> dict[str, Any]:
     """Prepare native measured-Wave k-space, calibration k-space, and PSF.
 
@@ -2306,6 +2371,8 @@ def prepare_normal_mprage(
         noise_prewhitening: Automatically use a compatible TWIX noise-adjust
             scan before standard PCA. Missing noise data safely fall back to
             an explicitly recorded no-op; malformed populated noise data fail.
+            ``False`` (the API default) selects the unwhitened path, whose
+            numerical result does not depend on the contract below.
         reuse: Reuse compatible inputs already present under ``output_root``.
             Identical fully recorded PSF requests may reuse hash-validated
             materialized inputs across software changes without recalibration.
@@ -2315,13 +2382,25 @@ def prepare_normal_mprage(
         accepted_psf_inputs: Optional source-matched standard/ROVir anchor for
             hash-identical PSF reuse during fresh PCA preparation; no ROVir
             transform or CSM is reused. Existing prepared trees remain immutable.
+        standard_prewhitening_contract: Apply the standard-CLI whitening
+            contract, whose default request is
+            :data:`MPRAGE_NOISE_PREWHITENING_DEFAULT`. New manifests record
+            that default as ``noise_prewhitening.request.default``, and an
+            existing ``vccN`` tree prepared under the other whitening state is
+            refused before the TWIX or any implementation file is read and
+            before any file is written, also with ``reuse=False``; a manifest
+            without a whitening record counts as unwhitened. ``False`` (the
+            API default, used by the metal and custom-CSM pipelines) keeps the
+            legacy contract: ``request.default`` is ``False`` and a historical
+            manifest without the record is reusable under either request.
 
     Returns:
         The native BART-input manifest.
 
     Raises:
         ValueError: If acquisition metadata, data dimensions, or existing
-            inputs are incompatible.
+            inputs are incompatible, or if the standard contract refuses an
+            existing tree (see :func:`_require_mprage_prewhitening_request`).
         FileExistsError: If a non-reusable input directory is non-empty.
     """
 
@@ -2330,6 +2409,20 @@ def prepare_normal_mprage(
     twix_path = Path(twix).expanduser().resolve()
     sequence_path = Path(sequence).expanduser().resolve()
     virtual_coils = validate_virtual_coils(virtual_coils)
+    variant_name = standard_variant_name(virtual_coils)
+    variant_root = standard_variant_root(output_root, virtual_coils)
+    destination = variant_root / NORMAL_INPUT_RELATIVE
+    manifest_path = destination / "manifest.json"
+    if standard_prewhitening_contract and manifest_path.is_file():
+        # Check the whitening contract first, also when reuse is disabled, so
+        # a mode change fails with an actionable message instead of the
+        # generic source-mismatch error and never rebuilds a tree whose
+        # branches belong to the other contract.
+        _require_mprage_prewhitening_request(
+            _load_json(manifest_path),
+            enabled=noise_prewhitening,
+            tree=variant_root,
+        )
     psf_settings = _normalize_psf_coefficient_settings(
         psf_coefficient_processing, psf_fit_kx_min, psf_fit_kx_max
     )
@@ -2344,10 +2437,6 @@ def prepare_normal_mprage(
     psf_settings["processing_implementation"] = (
         _psf_processing_implementation_identity()
     )
-    variant_name = standard_variant_name(virtual_coils)
-    variant_root = standard_variant_root(output_root, virtual_coils)
-    destination = variant_root / NORMAL_INPUT_RELATIVE
-    manifest_path = destination / "manifest.json"
     if manifest_path.is_file() and reuse:
         existing = _load_json(manifest_path)
         exact_match = _native_manifest_matches(
@@ -2556,6 +2645,11 @@ def prepare_normal_mprage(
         twix_path,
         physical_coils,
         enabled=noise_prewhitening,
+        default=(
+            MPRAGE_NOISE_PREWHITENING_DEFAULT
+            if standard_prewhitening_contract
+            else False
+        ),
         measurements=twix_measurements,
     )
     whitened_acs = apply_noise_prewhitening_coillast(
@@ -2945,6 +3039,7 @@ def prepare_retro_mprage(
     psf_fit_z_min: int | None = None,
     psf_fit_z_max: int | None = None,
     noise_prewhitening: bool = False,
+    standard_prewhitening_contract: bool = False,
 ) -> list[dict[str, Any]]:
     """Prepare selected direct-measured R3x2 MPRAGE BART input sets.
 
@@ -2965,13 +3060,18 @@ def prepare_retro_mprage(
         psf_fit_z_max: Optional exclusive manual cos-projection spatial index.
         noise_prewhitening: Require automatic noise prewhitening in the normal
             source contract; a missing noise scan is a recorded no-op.
+        standard_prewhitening_contract: Forwarded to
+            :func:`prepare_normal_mprage`. ``True`` (the standard CLIs) refuses
+            a normal tree prepared under the other whitening state before any
+            case directory is created; ``False`` keeps the legacy contract.
 
     Returns:
         One manifest per resolved native or low-resolution case.
 
     Raises:
-        ValueError: If requested resolutions collapse to duplicate grids or
-            existing cases were prepared from different sources.
+        ValueError: If requested resolutions collapse to duplicate grids,
+            existing cases were prepared from different sources, or the
+            standard contract refuses the normal tree.
         FileExistsError: If an incompatible case input directory is non-empty.
     """
 
@@ -2993,6 +3093,7 @@ def prepare_retro_mprage(
         noise_prewhitening=noise_prewhitening,
         reuse=True,
         allow_legacy_artifact_reuse=True,
+        standard_prewhitening_contract=standard_prewhitening_contract,
     )
     normal_prewhitening = normal.get(
         "noise_prewhitening",
@@ -3231,6 +3332,7 @@ def prepare_retro_mprage_r3x3(
     psf_fit_z_min: int | None = None,
     psf_fit_z_max: int | None = None,
     noise_prewhitening: bool = False,
+    standard_prewhitening_contract: bool = False,
 ) -> dict[str, Any]:
     """Prepare only native-grid R3x3 retrospective MPRAGE BART inputs.
 
@@ -3254,13 +3356,18 @@ def prepare_retro_mprage_r3x3(
         psf_fit_z_max: Optional exclusive cos-projection spatial index.
         noise_prewhitening: Require automatic noise prewhitening in the normal
             source contract; a missing noise scan is a recorded no-op.
+        standard_prewhitening_contract: Forwarded to
+            :func:`prepare_normal_mprage`. ``True`` (the standard CLIs) refuses
+            a normal tree prepared under the other whitening state before any
+            case directory is created; ``False`` keeps the legacy contract.
 
     Returns:
         Complete case-local preparation manifest.
 
     Raises:
-        ValueError: If the source cannot supply a pure R3x3 subset or any exact
-            data contract differs from native R3x3.
+        ValueError: If the source cannot supply a pure R3x3 subset, any exact
+            data contract differs from native R3x3, or the standard contract
+            refuses the normal tree.
         FileExistsError: If an incompatible partial case directory exists.
     """
     virtual_coils = validate_virtual_coils(virtual_coils)
@@ -3281,6 +3388,7 @@ def prepare_retro_mprage_r3x3(
         noise_prewhitening=noise_prewhitening,
         reuse=True,
         allow_legacy_artifact_reuse=True,
+        standard_prewhitening_contract=standard_prewhitening_contract,
     )
     normal_prewhitening = normal.get(
         "noise_prewhitening",

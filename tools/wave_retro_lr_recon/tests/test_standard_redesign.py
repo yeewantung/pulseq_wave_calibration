@@ -58,7 +58,8 @@ class StandardPcaContractTests(unittest.TestCase):
 
         self.assertEqual(DEFAULT_VIRTUAL_COILS, 24)
         self.assertEqual(DEFAULT_RETRO_CASE_IDS, ("native_r3x2", "lr_y_1p5mm_r3x2"))
-        # MPRAGE whitening stays opt-in; GRE whitens by default.
+        # The MPRAGE Python API stays default-off (its standard CLIs whiten by
+        # default); GRE whitens by default at both levels.
         for function, whitening_default in (
             (prepare_normal_mprage, False),
             (prepare_retro_mprage, False),
