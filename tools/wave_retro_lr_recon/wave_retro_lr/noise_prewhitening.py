@@ -40,6 +40,7 @@ def prepare_noise_prewhitening(
     physical_coils: int,
     *,
     enabled: bool = False,
+    default: bool = False,
     measurements: Sequence[Any] | None = None,
 ) -> NoisePrewhiteningPlan:
     """Inspect a TWIX file and prepare one physical-coil whitening transform.
@@ -49,6 +50,9 @@ def prepare_noise_prewhitening(
             when available, a noise-adjust acquisition.
         physical_coils: Validated receive-channel count of image/refscan data.
         enabled: Whether automatic noise prewhitening was requested.
+        default: The calling modality's default request, recorded as
+            ``request.default`` so a manifest states whether ``enabled``
+            followed or overrode that default. It never changes the transform.
         measurements: Optional measurements from an earlier mapVBVD geometry
             inspection. Supplying them avoids a duplicate TWIX metadata pass.
 
@@ -73,7 +77,7 @@ def prepare_noise_prewhitening(
         raise ValueError("Physical coil count must be positive.")
     request = {
         "enabled": bool(enabled),
-        "default": False,
+        "default": bool(default),
         "enable_flag": "--noise-prewhitening",
         "disable_flags": ["-no-noise-prewhitening", "--no-noise-prewhitening"],
     }
@@ -407,6 +411,37 @@ def prewhitening_request_matches(
         return False
     request = record.get("request")
     return isinstance(request, Mapping) and request.get("enabled") is bool(enabled)
+
+
+def recorded_prewhitening_request(manifest: Mapping[str, Any]) -> bool:
+    """Return the whitening request under which a manifest's inputs were made.
+
+    Unlike :func:`prewhitening_request_matches`, this does not let a
+    historical manifest satisfy every request: inputs prepared before the
+    ``noise_prewhitening`` field existed were never whitened, so they count
+    as a disabled request.
+
+    Args:
+        manifest: Existing prepared-input manifest.
+
+    Returns:
+        The recorded ``noise_prewhitening.request.enabled`` flag, or ``False``
+        for a historical manifest without the field.
+
+    Raises:
+        ValueError: If the field exists but has no boolean request flag.
+    """
+
+    if "noise_prewhitening" not in manifest:
+        return False
+    record = manifest.get("noise_prewhitening")
+    request = record.get("request") if isinstance(record, Mapping) else None
+    enabled = request.get("enabled") if isinstance(request, Mapping) else None
+    if not isinstance(enabled, bool):
+        raise ValueError(
+            "Prepared manifest has a malformed noise_prewhitening request record."
+        )
+    return enabled
 
 
 def load_recorded_whitening_matrix(

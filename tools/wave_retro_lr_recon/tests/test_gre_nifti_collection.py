@@ -307,6 +307,14 @@ class GreNiftiCollectionTests(unittest.TestCase):
                 if record["branch"] == "wavelet_selected_vcc24"
             )
             self.assertEqual(selected["reconstruction_manifest"]["lambda"], 0.015)
+            self.assertEqual(
+                manifest["variants"][0]["source_contract"]["noise_prewhitening"],
+                {
+                    "status": "legacy_unwhitened_source",
+                    "applied": False,
+                    "request_enabled": False,
+                },
+            )
             self.assertTrue(
                 (
                     root
@@ -326,6 +334,45 @@ class GreNiftiCollectionTests(unittest.TestCase):
                     / "fista_r0"
                     / "retro"
                     / "native_r3x3"
+                ).is_dir()
+            )
+
+    def test_prewhitened_variant_records_its_contract_and_selected_branch(self) -> None:
+        """Collect the prewhitened selected branch and its whitening summary."""
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / "reconstruction"
+            variant = root / "vcc24"
+            self._write_standard_normal_manifest(
+                variant,
+                {
+                    "version": 1,
+                    "status": "applied",
+                    "applied": True,
+                    "request": {"enabled": True, "default": True},
+                },
+            )
+            branch = "wavelet_selected_prewhitened_vcc24"
+            self._write_case(variant, "native_r3x1", Path("normal"), branches=(branch,))
+            self._write_standard_run(variant, "native_r3x1", Path("normal"), branch)
+            for geometry_id, case_location in CASE_LOCATIONS[1:]:
+                self._write_case(variant, geometry_id, case_location, branches=("fista_r0",))
+                self._write_standard_run(variant, geometry_id, case_location, "fista_r0")
+
+            manifest = build_gre_nifti_collection(root, require_retro=True)
+            contract = manifest["variants"][0]["source_contract"]
+            self.assertEqual(
+                contract["noise_prewhitening"],
+                {"status": "applied", "applied": True, "request_enabled": True},
+            )
+            selected = next(
+                record for record in manifest["cases"] if record["branch"] == branch
+            )
+            self.assertEqual(selected["geometry_id"], "native_r3x1")
+            self.assertEqual(selected["reconstruction_manifest"]["lambda"], 0.015)
+            self.assertTrue(
+                (
+                    root / "nifti_collection" / "vcc24" / "original_nifti" / branch / "normal"
                 ).is_dir()
             )
 
@@ -472,11 +519,15 @@ class GreNiftiCollectionTests(unittest.TestCase):
                 json.dumps(conversion), encoding="utf-8"
             )
 
-    def _write_standard_normal_manifest(self, variant: Path) -> None:
+    def _write_standard_normal_manifest(
+        self, variant: Path, noise_prewhitening: dict[str, object] | None = None
+    ) -> None:
         """Write a compact hash-bound VCC24 normal preparation fixture.
 
         Args:
             variant: Count-specific reconstruction root.
+            noise_prewhitening: Optional manifest whitening record; ``None``
+                models a manifest written before the field existed.
 
         Returns:
             None.
@@ -515,6 +566,8 @@ class GreNiftiCollectionTests(unittest.TestCase):
                 "basis": basis,
             },
         }
+        if noise_prewhitening is not None:
+            payload["noise_prewhitening"] = noise_prewhitening
         payload["output_artifacts"] = prepared_artifact_records(
             inputs,
             tuple(names),

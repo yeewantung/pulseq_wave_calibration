@@ -25,8 +25,10 @@ from wave_retro_lr.gre import (  # noqa: E402
     GRE_BART_ARRAY_AXIS_FLIPS,
     GRE_GEOMETRY_IDS,
     GRE_LOGICAL_AXIS_ROLES,
+    GRE_NOISE_PREWHITENING_DEFAULT,
     GRE_SHARED_WAVELET_LAMBDA,
     LOW_RESOLUTION_LIN_BOUNDS,
+    NORMAL_REUSE_ATTESTATION_NAME,
     WAVELET_SELECTION_BASENAME,
     WAVELET_SELECTION_SHA256,
     _crop_gre_wave_coil_in_pe,
@@ -63,6 +65,7 @@ from wave_retro_lr.psf import (  # noqa: E402
 )
 from wave_retro_lr.retrospective import resample_sensitivity_maps  # noqa: E402
 from wave_retro_lr.sampling import pure_cartesian_image_lattice_mask  # noqa: E402
+from wave_retro_lr.standard import prepared_artifact_records  # noqa: E402
 from scripts.convert_gre_bart_to_nifti import _canonicalize_saved_nifti  # noqa: E402
 from scripts.prepare_gre_normal import _parser as normal_parser  # noqa: E402
 from scripts.prepare_gre_retro import _parser as retro_parser  # noqa: E402
@@ -90,6 +93,266 @@ def _corrected_gre_coil_compression(
             "output_readout": logical_readout,
         }
     }
+
+
+def _write_reusable_vcc1_normal_tree(
+    root: Path, noise_prewhitening: dict[str, object] | None
+) -> tuple[Path, Path, Path]:
+    """Write a small source-bound ``vcc1`` normal GRE tree eligible for reuse.
+
+    The tree satisfies the retrospective legacy-artifact reuse contract, so
+    only its whitening record decides whether a request may reuse it.
+
+    Args:
+        root: Temporary user-selected output root.
+        noise_prewhitening: Manifest ``noise_prewhitening`` record, or ``None``
+            to model a historical manifest written before the field existed.
+
+    Returns:
+        TWIX path, sequence path, and the normal-input manifest path.
+    """
+
+    twix = root / "input.dat"
+    sequence = root / "input.seq"
+    twix.write_bytes(b"measured GRE")
+    sequence.write_bytes(b"matching sequence")
+    inputs = root / "vcc1" / "normal" / "bart_inputs"
+    inputs.mkdir(parents=True)
+    source_mask, source_sampling = pure_cartesian_image_lattice_mask(
+        (12, 72), acceleration_lin_par=(3, 1), residue_lin_par=(2, 0)
+    )
+    np.save(inputs / "sampling_mask.npy", source_mask, allow_pickle=False)
+    echoes = []
+    for echo_number in (1, 2):
+        echo_label = f"echo-{echo_number:02d}"
+        for prefix in ("wave_kspace", "psf"):
+            values = create_cfl(inputs / f"{prefix}_{echo_label}", (1000, 12, 72, 1, 1))
+            values[:] = np.complex64(echo_number + 0.5j)
+            values.flush()
+            del values
+        echoes.append(
+            {
+                "echo": echo_number,
+                "eco_counter": echo_number - 1,
+                "te_s": echo_number * 0.01,
+                "wave_kspace": f"wave_kspace_{echo_label}",
+                "psf": f"psf_{echo_label}",
+                "shared_calibration_id": "shared-test-calibration",
+            }
+        )
+    calibration = create_cfl(inputs / "kspace_calib", (250, 12, 72, 1))
+    calibration[:] = 1
+    calibration.flush()
+    del calibration
+    manifest: dict[str, object] = {
+        "status": "measured_multi_echo_wave_gre_bart_inputs_ready",
+        "standard_pca_variant": "vcc1",
+        "source": {
+            "twix": _file_identity(twix),
+            "sequence": _file_identity(sequence, include_hash=True),
+        },
+        "geometry": {
+            "case_id": "native_r3x1",
+            "matrix_ro_lin_par": [250, 12, 72],
+            "fov_mm_ro_lin_par": [220.0, 10.8, 180.0],
+            "readout_oversampling_factor": 4,
+        },
+        "coil_compression": {
+            **_corrected_gre_coil_compression(),
+            "physical_coils": 4,
+            "virtual_coils": 1,
+            "retained_energy": 0.9,
+            "basis": {
+                "path": "coil_compression_basis.npy",
+                "logical_sha256": "0" * 64,
+                "file_sha256": "0" * 64,
+            },
+        },
+        "sampling": {**source_sampling, "path": str(inputs / "sampling_mask.npy")},
+        "psf_calibration": {
+            "request": {"coefficient_processing": "sine-line"},
+            "shared_calibration_id": "shared-test-calibration",
+        },
+        "echoes": echoes,
+        "output_artifacts": prepared_artifact_records(
+            inputs, ("kspace_calib",), ("sampling_mask.npy",)
+        ),
+    }
+    if noise_prewhitening is not None:
+        manifest["noise_prewhitening"] = noise_prewhitening
+    manifest_path = inputs / "manifest.json"
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    return twix, sequence, manifest_path
+
+
+class GrePrewhiteningDefaultTests(unittest.TestCase):
+    """Verify the prewhitening default, its opt-out, and tree isolation."""
+
+    UNWHITENED_RECORDS = {
+        "legacy": None,
+        "disabled": {
+            "version": 1,
+            "status": "not_applied_disabled",
+            "applied": False,
+            "request": {"enabled": False, "default": False},
+        },
+    }
+    WHITENED_RECORD = {
+        "version": 1,
+        "status": "applied",
+        "applied": True,
+        "request": {"enabled": True, "default": True},
+    }
+
+    def test_default_refuses_unwhitened_tree_without_writing(self) -> None:
+        """Refuse legacy and disabled trees under the default, naming the opt-out."""
+
+        self.assertTrue(GRE_NOISE_PREWHITENING_DEFAULT)
+        for label, record in self.UNWHITENED_RECORDS.items():
+            with self.subTest(record=label), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder)
+                twix, sequence, manifest_path = _write_reusable_vcc1_normal_tree(
+                    root, record
+                )
+                before = {
+                    path.relative_to(root): path.read_bytes()
+                    for path in sorted(root.rglob("*"))
+                    if path.is_file()
+                }
+                for prepare, options in (
+                    (prepare_normal_gre, {"allow_legacy_artifact_reuse": True}),
+                    (prepare_normal_gre, {"reuse": False}),
+                    (prepare_retro_gre, {}),
+                    (prepare_retro_gre_r3x3, {}),
+                ):
+                    with self.assertRaisesRegex(
+                        ValueError,
+                        r"without noise prewhitening.*--no-noise-prewhitening.*new OUTPUT_ROOT",
+                    ):
+                        prepare(twix, root, sequence, virtual_coils=1, **options)
+                after = {
+                    path.relative_to(root): path.read_bytes()
+                    for path in sorted(root.rglob("*"))
+                    if path.is_file()
+                }
+                self.assertEqual(after, before)
+                self.assertFalse((root / "vcc1" / "retro").exists())
+                self.assertFalse(
+                    (root / "vcc1" / "normal" / NORMAL_REUSE_ATTESTATION_NAME).exists()
+                )
+
+    def test_opt_out_reuses_unwhitened_tree_unchanged(self) -> None:
+        """Reuse legacy and disabled trees byte-for-byte under the opt-out."""
+
+        for label, record in self.UNWHITENED_RECORDS.items():
+            with self.subTest(record=label), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder)
+                twix, sequence, manifest_path = _write_reusable_vcc1_normal_tree(
+                    root, record
+                )
+                historical = manifest_path.read_bytes()
+                manifest = prepare_normal_gre(
+                    twix,
+                    root,
+                    sequence,
+                    virtual_coils=1,
+                    noise_prewhitening=False,
+                    allow_legacy_artifact_reuse=True,
+                )
+                self.assertEqual(manifest, json.loads(historical))
+                self.assertEqual(manifest_path.read_bytes(), historical)
+                self.assertTrue(
+                    (root / "vcc1" / "normal" / NORMAL_REUSE_ATTESTATION_NAME).is_file()
+                )
+
+    def test_prewhitened_tree_resumes_by_default_and_refuses_opt_out(self) -> None:
+        """Keep a prewhitened tree closed to the unwhitened opt-out."""
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            twix, sequence, manifest_path = _write_reusable_vcc1_normal_tree(
+                root, self.WHITENED_RECORD
+            )
+            historical = manifest_path.read_bytes()
+            with self.assertRaisesRegex(
+                ValueError, r"with noise prewhitening.*Omit --no-noise-prewhitening"
+            ):
+                prepare_normal_gre(
+                    twix,
+                    root,
+                    sequence,
+                    virtual_coils=1,
+                    noise_prewhitening=False,
+                    allow_legacy_artifact_reuse=True,
+                )
+            manifest = prepare_normal_gre(
+                twix, root, sequence, virtual_coils=1, allow_legacy_artifact_reuse=True
+            )
+            self.assertEqual(manifest["noise_prewhitening"], self.WHITENED_RECORD)
+            self.assertEqual(manifest_path.read_bytes(), historical)
+
+    def test_malformed_whitening_record_is_never_reused(self) -> None:
+        """Reject a whitening record without a boolean request flag."""
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            twix, sequence, _ = _write_reusable_vcc1_normal_tree(
+                root, {"status": "applied", "applied": True}
+            )
+            for enabled in (True, False):
+                with self.assertRaisesRegex(ValueError, "malformed"):
+                    prepare_normal_gre(
+                        twix,
+                        root,
+                        sequence,
+                        virtual_coils=1,
+                        noise_prewhitening=enabled,
+                        allow_legacy_artifact_reuse=True,
+                    )
+
+    def test_launchers_pass_default_and_opt_out_to_preparation(self) -> None:
+        """Forward whitening by default and the legacy contract on request."""
+
+        with tempfile.TemporaryDirectory() as folder:
+            fake_bin = Path(folder) / "bin"
+            fake_bin.mkdir()
+            record = Path(folder) / "python_arguments.txt"
+            # Stop each launcher at its first Python call and record the
+            # preparation arguments; no BART command can be reached.
+            (fake_bin / "python").write_text(
+                '#!/usr/bin/env bash\nprintf \'%s\\n\' "$@" > "$RECORD"\nexit 7\n',
+                encoding="utf-8",
+            )
+            (fake_bin / "bart").write_text("#!/usr/bin/env bash\nexit 9\n", encoding="utf-8")
+            for executable in fake_bin.iterdir():
+                executable.chmod(0o755)
+            environment = {
+                "PATH": f"{fake_bin}:/usr/bin:/bin",
+                "RECORD": str(record),
+            }
+            for name in (
+                "sample_gre_normal_recon.sh",
+                "sample_gre_retro_lr_recon.sh",
+                "sample_gre_retro_r3x3_recon.sh",
+            ):
+                for extra, expected, rejected in (
+                    ((), "--noise-prewhitening", "--no-noise-prewhitening"),
+                    (("--no-noise-prewhitening",), "--no-noise-prewhitening", "--noise-prewhitening"),
+                ):
+                    with self.subTest(launcher=name, extra=extra):
+                        record.unlink(missing_ok=True)
+                        result = subprocess.run(
+                            ["bash", str(SCRIPTS / name), "in.dat", "out", "in.seq", *extra],
+                            capture_output=True,
+                            text=True,
+                            env=environment,
+                            check=False,
+                        )
+                        self.assertEqual(result.returncode, 7, result.stderr)
+                        arguments = record.read_text(encoding="utf-8").splitlines()
+                        self.assertTrue(arguments[0].endswith(".py"))
+                        self.assertIn(expected, arguments)
+                        self.assertNotIn(rejected, arguments)
 
 
 class GreGeometryAndEchoTests(unittest.TestCase):
@@ -274,6 +537,17 @@ class GreGeometryAndEchoTests(unittest.TestCase):
                 )
             )
             self.assertTrue(
+                _normal_manifest_matches_reusable_artifact(
+                    manifest,
+                    twix,
+                    sequence,
+                    automatic,
+                    noise_prewhitening=False,
+                )
+            )
+            # A manifest without a whitening record holds unwhitened inputs and
+            # can never satisfy a prewhitening request.
+            self.assertFalse(
                 _normal_manifest_matches_reusable_artifact(
                     manifest,
                     twix,
@@ -762,6 +1036,25 @@ class GreSampleInterfaceTests(unittest.TestCase):
             '"$GRE_SHARED_WAVELET_LAMBDA_SELECTED_VCC24"',
             normal_source,
         )
+        # Prewhitened VCC24 normal output has its own reviewed branch; other
+        # prewhitened counts keep the unvalidated label.
+        self.assertIn(
+            'GRE_SHARED_WAVELET_LAMBDA_SELECTED_PREWHITENED_VCC24="0.015"',
+            normal_source,
+        )
+        self.assertIn(
+            '[[ "$PREWHITENING_APPLIED" == true && "$VIRTUAL_COILS" == 24 ]]',
+            normal_source,
+        )
+        self.assertIn(
+            "run_branch wavelet_selected_prewhitened_vcc24 wavelet "
+            '"$GRE_SHARED_WAVELET_LAMBDA_SELECTED_PREWHITENED_VCC24"',
+            normal_source,
+        )
+        self.assertIn("run_branch wavelet_prewhitening_unvalidated", normal_source)
+        for source in (normal_source, retro_source, r3x3_source):
+            self.assertIn("NOISE_PREWHITENING=true", source)
+            self.assertIn("PREP_ARGS+=(--no-noise-prewhitening)", source)
         for source in (retro_source, r3x3_source):
             self.assertIn(
                 'GRE_SHARED_WAVELET_LAMBDA_TRANSFERRED_VCC12="0.015"',

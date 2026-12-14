@@ -1,6 +1,6 @@
 # Synthetic-Wave regularization handover
 
-Updated: 2026-10-12, America/New_York
+Updated: 2026-12-14, America/New_York
 
 For measured MPRAGE/GRE implementation, native-R3x3 support, the optional
 MPRAGE ROVir workflow, and the additive standard-plus-ROVir NIfTI collection,
@@ -22,6 +22,26 @@ deleting any sweep output.
 
 ## Current next action: validate prewhitening, then reassess lambda
 
+Status on 2026-12-14:
+
+- GRE is done. The prewhitened noise-controlled two-echo GRE sweep
+  (`docs/synthetic_gre_noise_controlled_sweep.md`, recorrupted split,
+  alpha 0.6 primary and alpha 1.2 check) selected Wavelet `1.5e-2` at native
+  R3x1 and `1.75e-2` at native R3x3. The registry holds the rows and hashes.
+- Measured GRE standard preparation now whitens by default. An existing
+  unwhitened `vccN` tree is refused unless `--no-noise-prewhitening` selects
+  its legacy contract. See
+  `../wave_retro_lr_recon/docs/gre_noise_prewhitening_default.md`.
+- The prewhitened GRE native-R3x2 and LIN-low-resolution-R3x2 evaluations are
+  pending.
+- The MPRAGE prewhitened sweep contract and reassessment are pending, so
+  measured MPRAGE prewhitening stays opt-in. Use the recorrupted-split design
+  for MPRAGE too: in the GRE runs, a shared-noise reference biased lambda low
+  by 24-30% at R3x1.
+
+The original ordered plan follows. Items 1-4 are complete for GRE and still
+open for MPRAGE.
+
 Continue this work in a fresh session. Begin read-only and do not run a
 production reconstruction or create an output root until the user confirms
 the exact directory and name. The ordered objectives are:
@@ -40,16 +60,19 @@ This user-authorized task supersedes the repository/output cleanup listed as
 the immediate work in Sections 12-13 of `EXPERIMENT_PLAN.md`. Cleanup remains
 deferred; the earlier completed experiments and their decisions remain frozen.
 
-Noise prewhitening remains disabled by default in the standard launchers.
-The experiment must request `--noise-prewhitening` explicitly. Absence of a
+Measured GRE standard launchers prewhiten by default. Measured MPRAGE
+launchers keep it disabled, so an MPRAGE experiment must request
+`--noise-prewhitening` explicitly. Absence of a
 real `MDH_NOISEADJSCAN` is a recorded no-op fallback; an empirically already
 white scan is also a recorded no-op. A populated but malformed, non-finite,
 undersampled, singular, ambiguous, or coil-count-mismatched noise scan is a
 hard error. Do not infer scanner-side whitening from the Siemens raw-data-
 correction bit alone and do not bypass the empirical covariance assessment.
 
-The 2026-08-21 one-shot sweep runners currently perform their own PCA and do
-not consume `wave_retro_lr.noise_prewhitening`. This is an implementation gap:
+The GRE noise-controlled sweep (`scripts/gre_synthetic_wave_sweep.py`) now
+consumes `wave_retro_lr.noise_prewhitening`. The 2026-08-21 MPRAGE one-shot
+sweep runner still performs its own PCA without it. This is an implementation
+gap:
 do not add a cosmetic flag or reuse an unwhitened PCA basis. The physical-coil
 noise transform must be estimated once, applied before PCA to every image and
 calibration/ACS stream, and bound to the new PCA basis, CSM, references,
@@ -101,7 +124,9 @@ Core implementation and existing integration:
 - `../wave_retro_lr_recon/scripts/prepare_mprage_normal.py` and
   `prepare_gre_normal.py`: preparation CLIs; and
 - `../wave_retro_lr_recon/scripts/sample_mprage_normal_recon.sh` and
-  `sample_gre_normal_recon.sh`: explicit opt-in user launchers.
+  `sample_gre_normal_recon.sh`: user launchers. MPRAGE whitening is an
+  explicit opt-in, and GRE whitening is the default with a
+  `--no-noise-prewhitening` opt-out.
 
 Focused standard-path tests:
 

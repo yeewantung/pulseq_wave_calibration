@@ -205,12 +205,16 @@ def _discover_collection_variants(
             {
                 "source_manifest": str(legacy_manifest.relative_to(root)),
                 "source_manifest_sha256": sha256_file(legacy_manifest),
+                "noise_prewhitening": _noise_prewhitening_summary(
+                    _load_json(legacy_manifest)
+                ),
             }
             if legacy_manifest.is_file()
             else {
                 "source_manifest": None,
                 "source_manifest_sha256": None,
                 "legacy_manifest_unavailable": True,
+                "noise_prewhitening": _noise_prewhitening_summary(None),
             }
         )
         variants.append(
@@ -261,6 +265,7 @@ def _discover_collection_variants(
                     "source": payload.get("source"),
                     "source_manifest": str(normal_manifest.relative_to(root)),
                     "source_manifest_sha256": sha256_file(normal_manifest),
+                    "noise_prewhitening": _noise_prewhitening_summary(payload),
                 },
             }
         )
@@ -269,6 +274,42 @@ def _discover_collection_variants(
             f"No complete legacy or vccN GRE outputs found in {root}."
         )
     return variants
+
+
+def _noise_prewhitening_summary(
+    manifest: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    """Summarize the receive-noise whitening contract of one source tree.
+
+    Every branch of a source tree, including ``fista_r0``, inherits the
+    whitening state of its normal inputs, so the summary is recorded once per
+    collected variant rather than inferred from branch names.
+
+    Args:
+        manifest: Normal preparation manifest, or ``None`` when a historical
+            root-level tree has no manifest.
+
+    Returns:
+        Recorded status, applied flag, and requested mode. Manifests without a
+        ``noise_prewhitening`` record predate the feature and are reported as
+        legacy unwhitened sources.
+    """
+
+    record = None if manifest is None else manifest.get("noise_prewhitening")
+    if not isinstance(record, Mapping):
+        return {
+            "status": "legacy_unwhitened_source",
+            "applied": False,
+            "request_enabled": False,
+        }
+    request = record.get("request")
+    return {
+        "status": record.get("status"),
+        "applied": record.get("applied") is True,
+        "request_enabled": (
+            request.get("enabled") if isinstance(request, Mapping) else None
+        ),
+    }
 
 
 def _validate_standard_run_manifests(

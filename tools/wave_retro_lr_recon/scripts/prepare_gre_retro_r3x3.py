@@ -11,7 +11,10 @@ from typing import Sequence
 TOOL_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(TOOL_ROOT))
 
-from wave_retro_lr.gre import prepare_retro_gre_r3x3  # noqa: E402
+from wave_retro_lr.gre import (  # noqa: E402
+    GRE_NOISE_PREWHITENING_DEFAULT,
+    prepare_retro_gre_r3x3,
+)
 from wave_retro_lr.standard import DEFAULT_VIRTUAL_COILS  # noqa: E402
 
 
@@ -41,15 +44,21 @@ def _parser() -> argparse.ArgumentParser:
         "--noise-prewhitening",
         dest="noise_prewhitening",
         action="store_true",
-        default=False,
-        help="Explicitly enable experimental TWIX noise-scan prewhitening.",
+        default=GRE_NOISE_PREWHITENING_DEFAULT,
+        help=(
+            "Whiten receive noise with the TWIX noise-adjust scan before "
+            "standard PCA (the GRE default)."
+        ),
     )
     prewhitening.add_argument(
         "-no-noise-prewhitening",
         "--no-noise-prewhitening",
         dest="noise_prewhitening",
         action="store_false",
-        help="Explicitly retain the current no-prewhitening default.",
+        help=(
+            "Select the legacy unwhitened contract, for example to resume an "
+            "OUTPUT_ROOT/vccN tree prepared before whitening became the default."
+        ),
     )
     parser.add_argument(
         "--psf-coefficient-processing",

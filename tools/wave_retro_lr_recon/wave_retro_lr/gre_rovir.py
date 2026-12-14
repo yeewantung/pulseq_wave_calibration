@@ -89,6 +89,12 @@ STANDARD_COMPARISON_BRANCHES = {
     ("native_r3x3", "wavelet"): "wavelet",
     ("native_r3x2", "fista_r0"): "fista_r0",
 }
+# Selected standard branches written when the standard tree is prewhitened
+# (the GRE default). A standard tree holds one whitening state, so at most one
+# of the two names exists for a given case.
+PREWHITENED_STANDARD_COMPARISON_BRANCHES = {
+    "wavelet_selected_vcc24": "wavelet_selected_prewhitened_vcc24",
+}
 SOURCE_CONSISTENCY_TOLERANCE = 1e-4
 
 
@@ -1421,6 +1427,10 @@ def write_comparison_qc(
         standard_case = standard_root / "normal" if case_id == "normal" else standard_root / "retro" / case_id
         rovir_path = case_dir / "nifti" / branch / "quantitative_complex" / "echo-01_complex.npy"
         standard_path = standard_case / "nifti" / standard_branch / "quantitative_complex" / "echo-01_complex.npy"
+        prewhitened_branch = PREWHITENED_STANDARD_COMPARISON_BRANCHES.get(standard_branch)
+        if not standard_path.is_file() and prewhitened_branch is not None:
+            standard_branch = prewhitened_branch
+            standard_path = standard_case / "nifti" / standard_branch / "quantitative_complex" / "echo-01_complex.npy"
         if not rovir_path.is_file() or not standard_path.is_file():
             continue
         standard = np.abs(np.load(standard_path))

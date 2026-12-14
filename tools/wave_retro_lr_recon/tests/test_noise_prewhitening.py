@@ -18,6 +18,7 @@ sys.path.insert(0, str(TOOL_ROOT))
 from scripts.prepare_gre_normal import _parser as gre_parser  # noqa: E402
 from scripts.prepare_mprage_normal import _parser as mprage_parser  # noqa: E402
 from wave_retro_lr.gre import (  # noqa: E402
+    GRE_NOISE_PREWHITENING_DEFAULT,
     prepare_normal_gre,
     prepare_retro_gre,
     prepare_retro_gre_r3x3,
@@ -34,6 +35,7 @@ from wave_retro_lr.noise_prewhitening import (  # noqa: E402
     persist_noise_prewhitening,
     prepare_noise_prewhitening,
     prewhitening_request_matches,
+    recorded_prewhitening_request,
 )
 from wave_retro_lr.rovir_feasibility import (  # noqa: E402
     prepare_mprage_rovir_source_anchor,
@@ -63,12 +65,13 @@ class _Stream:
 class NoisePrewhiteningTests(unittest.TestCase):
     """Validate default, fallback, numerical, and provenance behavior."""
 
-    def test_cli_defaults_to_off_and_accepts_explicit_modes(self) -> None:
-        """Keep whitening off by default and expose explicit on/off flags."""
+    def test_cli_defaults_follow_modality_policy_and_accept_explicit_modes(self) -> None:
+        """Whiten GRE by default, keep MPRAGE opt-in, and expose both flags."""
 
-        for parser in (mprage_parser(), gre_parser()):
+        self.assertIs(GRE_NOISE_PREWHITENING_DEFAULT, True)
+        for parser, expected_default in ((mprage_parser(), False), (gre_parser(), True)):
             default = parser.parse_args(["input.dat", "output", "input.seq"])
-            self.assertFalse(default.noise_prewhitening)
+            self.assertIs(default.noise_prewhitening, expected_default)
             enabled = parser.parse_args(
                 ["input.dat", "output", "input.seq", "--noise-prewhitening"]
             )
@@ -79,20 +82,28 @@ class NoisePrewhiteningTests(unittest.TestCase):
                 )
                 self.assertFalse(parsed.noise_prewhitening)
 
-        standard_launchers = (
+        mprage_launchers = (
             "sample_mprage_normal_recon.sh",
             "sample_mprage_retro_lr_recon.sh",
             "sample_mprage_retro_r3x3_recon.sh",
+        )
+        gre_launchers = (
             "sample_gre_normal_recon.sh",
             "sample_gre_retro_lr_recon.sh",
             "sample_gre_retro_r3x3_recon.sh",
         )
+        standard_launchers = (*mprage_launchers, *gre_launchers)
         for name in (
             *standard_launchers,
             "sample_mprage_rovir_recon.sh",
         ):
             source = (TOOL_ROOT / "scripts" / name).read_text(encoding="utf-8")
-            self.assertIn("NOISE_PREWHITENING=false", source, name)
+            expected = (
+                "NOISE_PREWHITENING=true"
+                if name in gre_launchers
+                else "NOISE_PREWHITENING=false"
+            )
+            self.assertIn(expected, source, name)
             self.assertIn("--noise-prewhitening", source, name)
             self.assertIn("-no-noise-prewhitening", source, name)
             self.assertIn("--no-noise-prewhitening", source, name)
@@ -105,21 +116,29 @@ class NoisePrewhiteningTests(unittest.TestCase):
                 name,
             )
 
-    def test_public_preparation_apis_default_to_off(self) -> None:
-        """Keep all standard and ROVir preparation APIs default-off."""
+    def test_public_preparation_api_defaults_follow_modality_policy(self) -> None:
+        """Whiten standard GRE by default; keep MPRAGE and ROVir APIs default-off."""
 
         for function in (
             prepare_normal_mprage,
             prepare_retro_mprage,
             prepare_retro_mprage_r3x3,
-            prepare_normal_gre,
-            prepare_retro_gre,
-            prepare_retro_gre_r3x3,
             prepare_mprage_rovir_source_anchor,
             prepare_normal_rovir_invocation,
         ):
-            self.assertFalse(
+            self.assertIs(
                 signature(function).parameters["noise_prewhitening"].default,
+                False,
+                function.__name__,
+            )
+        for function in (
+            prepare_normal_gre,
+            prepare_retro_gre,
+            prepare_retro_gre_r3x3,
+        ):
+            self.assertIs(
+                signature(function).parameters["noise_prewhitening"].default,
+                True,
                 function.__name__,
             )
 
@@ -134,6 +153,47 @@ class NoisePrewhiteningTests(unittest.TestCase):
         self.assertEqual(plan.record["status"], "not_applied_disabled")
         self.assertFalse(plan.record["request"]["default"])
         self.assertIsNone(plan.matrix)
+
+    def test_recorded_default_never_changes_the_disabled_transform(self) -> None:
+        """Record a modality's default request without whitening an opt-out."""
+
+        with tempfile.TemporaryDirectory() as folder:
+            twix = Path(folder) / "input.dat"
+            twix.write_bytes(b"placeholder")
+            with patch.dict(sys.modules, {"mapvbvd": None}):
+                legacy = prepare_noise_prewhitening(twix, 4)
+                opt_out = prepare_noise_prewhitening(twix, 4, default=True)
+        self.assertEqual(opt_out.record["status"], "not_applied_disabled")
+        self.assertFalse(opt_out.record["request"]["enabled"])
+        self.assertTrue(opt_out.record["request"]["default"])
+        self.assertIsNone(opt_out.matrix)
+        self.assertIsNone(opt_out.covariance)
+        self.assertEqual(
+            {key: value for key, value in opt_out.record.items() if key != "request"},
+            {key: value for key, value in legacy.record.items() if key != "request"},
+        )
+
+    def test_recorded_request_counts_legacy_manifests_as_unwhitened(self) -> None:
+        """Read the recorded request strictly, without legacy leniency."""
+
+        self.assertFalse(recorded_prewhitening_request({"format_version": 4}))
+        self.assertTrue(
+            recorded_prewhitening_request(
+                {"noise_prewhitening": {"request": {"enabled": True}}}
+            )
+        )
+        self.assertFalse(
+            recorded_prewhitening_request(
+                {"noise_prewhitening": {"request": {"enabled": False}}}
+            )
+        )
+        for malformed in (
+            {"noise_prewhitening": None},
+            {"noise_prewhitening": {"status": "applied"}},
+            {"noise_prewhitening": {"request": {"enabled": "true"}}},
+        ):
+            with self.assertRaisesRegex(ValueError, "malformed"):
+                recorded_prewhitening_request(malformed)
 
     def test_legacy_manifest_is_compatible_without_relabeling(self) -> None:
         """Reuse a pre-feature manifest in either automatic or forced-off mode."""

@@ -58,11 +58,12 @@ class StandardPcaContractTests(unittest.TestCase):
 
         self.assertEqual(DEFAULT_VIRTUAL_COILS, 24)
         self.assertEqual(DEFAULT_RETRO_CASE_IDS, ("native_r3x2", "lr_y_1p5mm_r3x2"))
-        for function in (
-            prepare_normal_mprage,
-            prepare_retro_mprage,
-            prepare_normal_gre,
-            prepare_retro_gre,
+        # MPRAGE whitening stays opt-in; GRE whitens by default.
+        for function, whitening_default in (
+            (prepare_normal_mprage, False),
+            (prepare_retro_mprage, False),
+            (prepare_normal_gre, True),
+            (prepare_retro_gre, True),
         ):
             self.assertEqual(
                 inspect.signature(function).parameters["virtual_coils"].default,
@@ -72,7 +73,7 @@ class StandardPcaContractTests(unittest.TestCase):
                 inspect.signature(function).parameters[
                     "noise_prewhitening"
                 ].default,
-                False,
+                whitening_default,
             )
         self.assertEqual(
             inspect.signature(prepare_retro_mprage).parameters["case_ids"].default,

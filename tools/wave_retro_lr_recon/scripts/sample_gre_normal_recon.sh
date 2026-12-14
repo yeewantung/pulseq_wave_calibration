@@ -5,6 +5,8 @@ set -euo pipefail
 
 usage() {
     echo "Usage: $0 TWIX.dat OUTPUT_ROOT SEQUENCE.seq [--virtual-coils N] [--noise-prewhitening | --no-noise-prewhitening] [--ecalib-crop VALUE] [-g]"
+    echo "       (default: --noise-prewhitening; --no-noise-prewhitening selects the legacy unwhitened contract"
+    echo "        and is required to resume an OUTPUT_ROOT prepared without whitening)"
     echo "       [--reg-full | --wavelet-only | --fista-only] (default: --wavelet-only)"
     echo "       [--wavelet-lambda VALUE] (one shared value for every echo)"
     echo "       [--psf-coefficient-processing smooth|sine-line] [--psf-fit-kx-min INDEX --psf-fit-kx-max INDEX]"
@@ -13,11 +15,13 @@ if [[ "${1:-}" == -h || "${1:-}" == --help ]]; then usage; exit 0; fi
 [[ $# -ge 3 ]] || { usage >&2; exit 2; }
 TWIX_FILE="$1"; OUTPUT_ROOT="${2%/}"; SEQUENCE_FILE="$3"; shift 3
 VIRTUAL_COILS=24; ECALIB_CROP="0.6"; USE_GPU=false
-NOISE_PREWHITENING=false
+NOISE_PREWHITENING=true
 RECON_PROFILE="wavelet-only"; PROFILE_EXPLICIT=false
 PSF_COEFFICIENT_PROCESSING="sine-line"; PSF_FIT_KX_MIN=""; PSF_FIT_KX_MAX=""
 GRE_SHARED_WAVELET_LAMBDA_TRANSFERRED_VCC12="0.015"
 GRE_SHARED_WAVELET_LAMBDA_SELECTED_VCC24="0.015"
+# Prewhitened VCC24 R3x1 grid optimum of the noise-controlled synthetic sweep.
+GRE_SHARED_WAVELET_LAMBDA_SELECTED_PREWHITENED_VCC24="0.015"
 GRE_SHARED_WAVELET_LAMBDA="$GRE_SHARED_WAVELET_LAMBDA_TRANSFERRED_VCC12"
 GRE_WAVELET_LAMBDA_EXPLICIT=false
 select_profile() { [[ "$PROFILE_EXPLICIT" == false ]] || { echo "Error: reconstruction-profile flags are mutually exclusive." >&2; exit 2; }; RECON_PROFILE="$1"; PROFILE_EXPLICIT=true; }
@@ -94,10 +98,10 @@ if [[ "$RECON_PROFILE" == reg-full || "$RECON_PROFILE" == fista-only ]]; then ru
 if [[ "$RECON_PROFILE" == reg-full || "$RECON_PROFILE" == wavelet-only ]]; then
     if [[ "$GRE_WAVELET_LAMBDA_EXPLICIT" == true ]]; then
         run_branch wavelet_candidate wavelet "$GRE_SHARED_WAVELET_LAMBDA" BARTWaveGRENormalWaveletCandidate
+    elif [[ "$PREWHITENING_APPLIED" == true && "$VIRTUAL_COILS" == 24 ]]; then
+        run_branch wavelet_selected_prewhitened_vcc24 wavelet "$GRE_SHARED_WAVELET_LAMBDA_SELECTED_PREWHITENED_VCC24" BARTWaveGRENormalWaveletSelectedPrewhitenedVCC24
     elif [[ "$PREWHITENING_APPLIED" == true ]]; then
-        PREWHITENING_REFERENCE_LAMBDA="$GRE_SHARED_WAVELET_LAMBDA_TRANSFERRED_VCC12"
-        [[ "$VIRTUAL_COILS" == 24 ]] && PREWHITENING_REFERENCE_LAMBDA="$GRE_SHARED_WAVELET_LAMBDA_SELECTED_VCC24"
-        run_branch wavelet_prewhitening_unvalidated wavelet "$PREWHITENING_REFERENCE_LAMBDA" BARTWaveGRENormalWaveletPrewhiteningUnvalidated
+        run_branch wavelet_prewhitening_unvalidated wavelet "$GRE_SHARED_WAVELET_LAMBDA_TRANSFERRED_VCC12" BARTWaveGRENormalWaveletPrewhiteningUnvalidated
     elif [[ "$VIRTUAL_COILS" == 24 ]]; then
         run_branch wavelet_selected_vcc24 wavelet "$GRE_SHARED_WAVELET_LAMBDA_SELECTED_VCC24" BARTWaveGRENormalWaveletSelectedVCC24
     else

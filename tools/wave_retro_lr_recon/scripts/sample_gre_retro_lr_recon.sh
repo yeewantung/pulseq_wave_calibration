@@ -5,6 +5,8 @@ set -euo pipefail
 
 usage() {
     echo "Usage: $0 TWIX.dat OUTPUT_ROOT SEQUENCE.seq [--virtual-coils N] [--noise-prewhitening | --no-noise-prewhitening] [--ecalib-crop VALUE] [-g]"
+    echo "       (default: --noise-prewhitening; --no-noise-prewhitening selects the legacy unwhitened contract"
+    echo "        and is required to resume an OUTPUT_ROOT prepared without whitening)"
     echo "       [--reg-full | --wavelet-only | --fista-only] (default: --fista-only)"
     echo "       [--psf-coefficient-processing smooth|sine-line] [--psf-fit-kx-min INDEX --psf-fit-kx-max INDEX]"
 }
@@ -12,7 +14,7 @@ if [[ "${1:-}" == -h || "${1:-}" == --help ]]; then usage; exit 0; fi
 [[ $# -ge 3 ]] || { usage >&2; exit 2; }
 TWIX_FILE="$1"; OUTPUT_ROOT="${2%/}"; SEQUENCE_FILE="$3"; shift 3
 VIRTUAL_COILS=24; ECALIB_CROP="0.6"; USE_GPU=false
-NOISE_PREWHITENING=false
+NOISE_PREWHITENING=true
 RECON_PROFILE="fista-only"; PROFILE_EXPLICIT=false
 PSF_COEFFICIENT_PROCESSING="sine-line"; PSF_FIT_KX_MIN=""; PSF_FIT_KX_MAX=""
 GRE_SHARED_WAVELET_LAMBDA_TRANSFERRED_VCC12="0.015"
@@ -75,6 +77,9 @@ run_case_branch() {
     python "$SCRIPT_DIR/manage_standard_reconstruction.py" record "${state_args[@]}" >/dev/null
 }
 
+# Retrospective prewhitened Wavelet branches keep the unvalidated label: the
+# prewhitened native-R3x3 VCC24 optimum is 0.0175 (0.015 costs +0.25% NRMSE)
+# and the R3x2 prewhitened sweeps are pending.
 for case_id in native_r3x2 lin_low_resolution_r3x2; do
     maps="$NORMAL_OUTPUT/coil_sens"; [[ "$case_id" == lin_low_resolution_r3x2 ]] && maps="$RETRO_ROOT/$case_id/bart_inputs/coil_sens"
     if [[ "$RECON_PROFILE" == reg-full || "$RECON_PROFILE" == fista-only ]]; then run_case_branch "$case_id" "$maps" fista_r0 fista 0 "BARTWaveGRE${case_id}FISTAR0"; fi

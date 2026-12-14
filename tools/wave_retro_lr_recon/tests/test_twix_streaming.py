@@ -235,7 +235,13 @@ class StreamingTests(unittest.TestCase):
                 patch.object(gre, "_fit_gre_projection_coefficients",
                              return_value=(*coefficients, {"projection_quality": {}})),
             ):
-                manifest = gre.prepare_normal_gre(twix, root / "outputs", sequence, virtual_coils=1)
+                # The fixture carries no TWIX acquisition counters or noise
+                # stream, and the expected k-space below uses the unwhitened
+                # basis, so this streaming test selects the unwhitened contract.
+                manifest = gre.prepare_normal_gre(
+                    twix, root / "outputs", sequence, virtual_coils=1,
+                    noise_prewhitening=False,
+                )
             native.load_img.assert_not_called()
             self.assertEqual(len(stream.selections), 72 * 2)
             self.assertFalse(manifest["image_reading"]["physical_image_materialized"])

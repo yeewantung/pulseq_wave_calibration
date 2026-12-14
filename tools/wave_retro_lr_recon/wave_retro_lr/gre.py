@@ -36,7 +36,7 @@ from .noise_prewhitening import (
     combined_prewhitening_and_compression_basis,
     persist_noise_prewhitening,
     prepare_noise_prewhitening,
-    prewhitening_request_matches,
+    recorded_prewhitening_request,
 )
 from .standard import (
     DEFAULT_VIRTUAL_COILS,
@@ -66,7 +66,16 @@ GRE_GEOMETRY_IDS = (
     "lin_low_resolution_r3x2",
     "native_r3x3",
 )
+# One shared-echo Wavelet value serves both noise contracts. Unwhitened Ncc=24
+# inputs keep the reviewed 2026-08-21 reassessment value. For prewhitened
+# Ncc=24 inputs, the noise-controlled synthetic sweep (independent recorrupted
+# reference, alpha 0.6) has its native-R3x1 grid optimum at the same value
+# (refined 0.0151) and native R3x3 at 0.0175, where 0.015 costs +0.25% NRMSE.
+# Evidence hashes: synthetic tool docs/regularization_selection_registry.md.
 GRE_SHARED_WAVELET_LAMBDA = 0.015
+# Measured GRE preparation whitens receive noise with the TWIX noise-adjust
+# scan unless --no-noise-prewhitening selects the legacy unwhitened contract.
+GRE_NOISE_PREWHITENING_DEFAULT = True
 GRE_LOGICAL_AXIS_ROLES = ("readout", "phase", "slice")
 GRE_BART_ARRAY_AXIS_FLIPS = (False, True, False)
 GRE_BART_OUTPUT_CONVENTION_VERSION = 2
@@ -1070,6 +1079,80 @@ def _validate_recoverable_retro_directory(
         )
 
 
+def _gre_prewhitening_request_matches(
+    manifest: Mapping[str, Any], *, enabled: bool
+) -> bool:
+    """Check one GRE manifest against a whitening request without legacy leniency.
+
+    Args:
+        manifest: Existing normal GRE preparation manifest.
+        enabled: Requested automatic-prewhitening mode.
+
+    Returns:
+        ``True`` only when the recorded request equals ``enabled``. A manifest
+        without a ``noise_prewhitening`` field holds unwhitened inputs and
+        therefore matches only a disabled request; a malformed record never
+        matches.
+    """
+
+    try:
+        return recorded_prewhitening_request(manifest) is bool(enabled)
+    except ValueError:
+        return False
+
+
+def _require_gre_prewhitening_request(
+    manifest: Mapping[str, Any], *, enabled: bool, tree: Path
+) -> None:
+    """Refuse to reuse a GRE tree prepared under the other whitening contract.
+
+    One ``vccN`` tree holds exactly one whitening state: its prepared inputs,
+    CSM, and every reconstruction branch derive from them. Whitened and
+    unwhitened products are therefore never mixed in one tree.
+
+    Args:
+        manifest: Existing normal GRE preparation manifest.
+        enabled: Requested automatic-prewhitening mode.
+        tree: Standard ``OUTPUT_ROOT/vccN`` tree containing the manifest.
+
+    Returns:
+        None when the recorded and requested modes agree.
+
+    Raises:
+        ValueError: If the record is malformed or the modes differ. The message
+            names the flag that resumes the existing tree and recommends a new
+            output root for the other contract.
+    """
+
+    try:
+        recorded = recorded_prewhitening_request(manifest)
+    except ValueError as exc:
+        raise ValueError(f"{exc} Tree: {tree}") from exc
+    if recorded is bool(enabled):
+        return
+    if enabled:
+        record = manifest.get("noise_prewhitening")
+        status = (
+            record.get("status", "unknown")
+            if isinstance(record, Mapping)
+            else "legacy_unwhitened_source (no noise_prewhitening record)"
+        )
+        raise ValueError(
+            f"Existing GRE inputs in {tree} were prepared without noise "
+            f"prewhitening (status: {status}). GRE preparation now prewhitens by "
+            "default and never mixes whitened and unwhitened products in one "
+            "tree. Pass --no-noise-prewhitening to resume or reuse this tree "
+            "under its unwhitened contract, or choose a new OUTPUT_ROOT for the "
+            "prewhitened default."
+        )
+    raise ValueError(
+        f"Existing GRE inputs in {tree} were prepared with noise prewhitening, "
+        "so --no-noise-prewhitening cannot reuse them. Omit "
+        "--no-noise-prewhitening to resume this tree, or choose a new "
+        "OUTPUT_ROOT for an unwhitened reconstruction."
+    )
+
+
 def _source_matches(
     existing: Mapping[str, Any],
     twix: Path,
@@ -1086,7 +1169,8 @@ def _source_matches(
         sequence: Current sequence path.
         settings: Current PSF-processing request.
         virtual_coils: Optional requested standard-PCA channel count.
-        noise_prewhitening: Requested automatic-prewhitening mode.
+        noise_prewhitening: Requested automatic-prewhitening mode. Production
+            callers always pass it explicitly.
 
     Returns:
         True only when source identities and settings match.
@@ -1106,7 +1190,7 @@ def _source_matches(
         and existing.get("wavelet_selection")
         == gre_wavelet_selection_provenance("native_r3x1", echo_count)
         and _uses_alias_free_coil_calibration(existing)
-        and prewhitening_request_matches(
+        and _gre_prewhitening_request_matches(
             existing, enabled=noise_prewhitening
         )
         and (
@@ -1143,14 +1227,16 @@ def _normal_manifest_matches_reusable_artifact(
         sequence: Requested matching Pulseq sequence path.
         settings: Normalized current PSF-processing request.
         virtual_coils: Optional requested standard-PCA channel count.
-        noise_prewhitening: Requested automatic-prewhitening mode.
+        noise_prewhitening: Requested automatic-prewhitening mode. Production
+            callers always pass it explicitly; historical manifests without a
+            whitening record match only a disabled request.
 
     Returns:
         ``True`` when source identity and the narrow compatibility policy match.
     """
 
     source = manifest.get("source", {})
-    if not prewhitening_request_matches(
+    if not _gre_prewhitening_request_matches(
         manifest, enabled=noise_prewhitening
     ):
         return False
@@ -1882,7 +1968,7 @@ def prepare_normal_gre(
     psf_coefficient_processing: str = "sine-line",
     psf_fit_kx_min: int | None = None,
     psf_fit_kx_max: int | None = None,
-    noise_prewhitening: bool = False,
+    noise_prewhitening: bool = GRE_NOISE_PREWHITENING_DEFAULT,
     reuse: bool = True,
     allow_legacy_artifact_reuse: bool = False,
 ) -> dict[str, Any]:
@@ -1898,8 +1984,10 @@ def prepare_normal_gre(
             explicit ``smooth`` processing.
         psf_fit_kx_min: Optional inclusive manual sine-line bound.
         psf_fit_kx_max: Optional exclusive manual sine-line bound.
-        noise_prewhitening: Automatically use a compatible TWIX noise-adjust
-            scan before standard PCA. Missing noise data are recorded no-ops.
+        noise_prewhitening: Use a compatible TWIX noise-adjust scan to whiten
+            image data and ACS before standard PCA (default). Missing noise
+            data are recorded no-ops. ``False`` selects the legacy unwhitened
+            contract, whose numerical path is unchanged.
         reuse: Reuse an identity-matched completed input set.
         allow_legacy_artifact_reuse: Permit retrospective callers to reuse
             source-matched legacy measured k-space and PSFs without rewriting
@@ -1907,6 +1995,12 @@ def prepare_normal_gre(
 
     Returns:
         Native preparation manifest.
+
+    Raises:
+        ValueError: If an existing tree was prepared under the other
+            whitening contract, even with ``reuse=False`` (see
+            :func:`_require_gre_prewhitening_request`), or if sources or
+            settings differ from a reusable manifest.
     """
 
     import torch
@@ -1918,6 +2012,16 @@ def prepare_normal_gre(
     variant_name = standard_variant_name(virtual_coils)
     destination = standard_variant_root(output_root, virtual_coils) / NORMAL_INPUT_RELATIVE
     manifest_path = destination / "manifest.json"
+    if manifest_path.is_file():
+        # Check the whitening contract first, also when reuse is disabled, so
+        # a mode change fails with an actionable message instead of the
+        # generic source-mismatch error and never rebuilds a tree whose
+        # branches belong to the other contract.
+        _require_gre_prewhitening_request(
+            _load_json(manifest_path),
+            enabled=noise_prewhitening,
+            tree=standard_variant_root(output_root, virtual_coils),
+        )
     if manifest_path.is_file() and reuse:
         existing = _load_json(manifest_path)
         exact_match = _source_matches(
@@ -2119,6 +2223,7 @@ def prepare_normal_gre(
         twix_path,
         physical_coils,
         enabled=noise_prewhitening,
+        default=GRE_NOISE_PREWHITENING_DEFAULT,
         measurements=twix_measurements,
     )
     whitened_acs = apply_noise_prewhitening_coillast(
@@ -2375,7 +2480,7 @@ def prepare_retro_gre(
     psf_coefficient_processing: str = "sine-line",
     psf_fit_kx_min: int | None = None,
     psf_fit_kx_max: int | None = None,
-    noise_prewhitening: bool = False,
+    noise_prewhitening: bool = GRE_NOISE_PREWHITENING_DEFAULT,
 ) -> list[dict[str, Any]]:
     """Prepare measured native and LIN-cropped retrospective R3x2 GRE inputs.
 
@@ -2389,7 +2494,9 @@ def prepare_retro_gre(
         psf_fit_kx_min: Optional inclusive manual sine-line bound.
         psf_fit_kx_max: Optional exclusive manual sine-line bound.
         noise_prewhitening: Require automatic noise prewhitening in the normal
-            source contract; a missing noise scan is a recorded no-op.
+            source contract (default); a missing noise scan is a recorded
+            no-op. ``False`` selects the legacy unwhitened contract. A normal
+            tree prepared under the other contract is refused, never reused.
 
     Returns:
         Native-R3x2 and LIN-low-resolution-R3x2 manifests.
@@ -2651,7 +2758,7 @@ def prepare_retro_gre_r3x3(
     psf_coefficient_processing: str = "sine-line",
     psf_fit_kx_min: int | None = None,
     psf_fit_kx_max: int | None = None,
-    noise_prewhitening: bool = False,
+    noise_prewhitening: bool = GRE_NOISE_PREWHITENING_DEFAULT,
 ) -> dict[str, Any]:
     """Prepare only native-grid R3x3 retrospective multi-echo GRE inputs.
 
@@ -2669,7 +2776,9 @@ def prepare_retro_gre_r3x3(
         psf_fit_kx_min: Optional inclusive manual sine-line bound.
         psf_fit_kx_max: Optional exclusive manual sine-line bound.
         noise_prewhitening: Require automatic noise prewhitening in the normal
-            source contract; a missing noise scan is a recorded no-op.
+            source contract (default); a missing noise scan is a recorded
+            no-op. ``False`` selects the legacy unwhitened contract. A normal
+            tree prepared under the other contract is refused, never reused.
 
     Returns:
         Complete native-R3x3 case-local preparation manifest.
