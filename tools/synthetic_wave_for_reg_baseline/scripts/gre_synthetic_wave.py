@@ -785,6 +785,103 @@ def completed_manifest_reusable(
     return isinstance(recorded, str) and output_sha256 == recorded
 
 
+NOISE_CONTROLLED_CASE_IDS = ("native_r3x1", NATIVE_R3X3_CASE_ID)
+AIR_NOISE_PROFILE_DEFAULTS = {
+    "threshold_fraction": 0.1,
+    "smoothing_voxels": 9,
+    "dilation_voxels": 12,
+    "smoothing_positions": 9,
+}
+
+
+def validate_noise_protocol(noise: Any) -> dict[str, Any]:
+    """Validate the format-version-4 noise protocol.
+
+    Args:
+        noise: Parsed ``noise`` configuration object. ``prewhitening`` must be
+            true. ``independent_reference`` is either ``null`` (the source
+            itself is the reference, as in earlier sweeps) or an object with a
+            positive ``alpha`` and a nonnegative integer ``seed``.
+            ``air_noise_profile`` optionally overrides the air-voxel noise
+            estimator settings.
+
+    Returns:
+        Normalized protocol with explicit estimator settings and, when split,
+        the test/reference noise-variance factors.
+
+    Raises:
+        ValueError: If a field is missing, has the wrong type, or is out of range.
+    """
+
+    if not isinstance(noise, Mapping) or noise.get("prewhitening") is not True:
+        raise ValueError("format_version 4 requires noise.prewhitening = true.")
+    split = noise.get("independent_reference")
+    normalized: dict[str, Any] = {"prewhitening": True, "independent_reference": None}
+    if split is not None:
+        if not isinstance(split, Mapping):
+            raise ValueError("noise.independent_reference must be null or an object.")
+        alpha = float(split.get("alpha", math.nan))
+        seed = split.get("seed")
+        if not math.isfinite(alpha) or alpha <= 0.0:
+            raise ValueError("noise.independent_reference.alpha must be finite and positive.")
+        if isinstance(seed, bool) or not isinstance(seed, int) or seed < 0:
+            raise ValueError("noise.independent_reference.seed must be a nonnegative integer.")
+        normalized["independent_reference"] = {
+            "alpha": alpha,
+            "seed": seed,
+            "test_noise_variance_factor": 1.0 + alpha**2,
+            "reference_noise_variance_factor": 1.0 + 1.0 / alpha**2,
+        }
+    profile = dict(AIR_NOISE_PROFILE_DEFAULTS)
+    overrides = noise.get("air_noise_profile", {})
+    if not isinstance(overrides, Mapping) or set(overrides) - set(profile):
+        raise ValueError(f"noise.air_noise_profile accepts only {sorted(profile)}.")
+    profile.update(overrides)
+    if not 0.0 < float(profile["threshold_fraction"]) < 1.0 or any(
+        int(profile[key]) < 1 for key in ("smoothing_voxels", "dilation_voxels", "smoothing_positions")
+    ):
+        raise ValueError("noise.air_noise_profile settings are out of range.")
+    normalized["air_noise_profile"] = profile
+    return normalized
+
+
+def validate_synthstrip_brain_mask(brain: Any) -> dict[str, Any]:
+    """Validate the format-version-4 SynthStrip brain-mask candidate settings.
+
+    Args:
+        brain: Parsed ``brain_mask`` configuration object.
+
+    Returns:
+        Normalized SynthStrip settings: FreeSurfer installation, border, threads.
+
+    Raises:
+        ValueError: If the method, source image, or tool settings are invalid.
+    """
+
+    if (
+        not isinstance(brain, Mapping)
+        or brain.get("method") != "synthstrip"
+        or brain.get("source_case") != "native_r3x1"
+        or brain.get("source_echo") != 1
+    ):
+        raise ValueError(
+            "format_version 4 requires a SynthStrip brain mask computed on the native_r3x1 echo-1 reference."
+        )
+    home = Path(str(brain.get("freesurfer_home", ""))).expanduser()
+    border = float(brain.get("border_mm", math.nan))
+    threads = brain.get("threads")
+    if not home.is_absolute() or not math.isfinite(border) or not isinstance(threads, int) or threads < 1:
+        raise ValueError("brain_mask requires an absolute freesurfer_home, finite border_mm, and threads >= 1.")
+    return {
+        "method": "synthstrip",
+        "source_case": "native_r3x1",
+        "source_echo": 1,
+        "freesurfer_home": str(home),
+        "border_mm": border,
+        "threads": threads,
+    }
+
+
 def validate_config_document(config: Mapping[str, Any]) -> dict[str, Any]:
     """Validate the immutable local GRE sweep configuration fields.
 
@@ -796,7 +893,7 @@ def validate_config_document(config: Mapping[str, Any]) -> dict[str, Any]:
     """
 
     format_version = config.get("format_version")
-    if format_version not in {1, 2, 3} or config.get("workflow") != WORKFLOW_NAME:
+    if format_version not in {1, 2, 3, 4} or config.get("workflow") != WORKFLOW_NAME:
         raise ValueError("Unsupported GRE sweep configuration schema.")
     geometry = config.get("geometry")
     if not isinstance(geometry, Mapping):
@@ -814,12 +911,14 @@ def validate_config_document(config: Mapping[str, Any]) -> dict[str, Any]:
     if config.get("runtime", {}).get("backend") != "gpu":
         raise ValueError("The approved GRE sweep backend is fixed to GPU.")
     sweep = config.get("sweep", {})
-    if format_version == 3:
+    if format_version in {3, 4}:
         if sweep.get("mode") != "wavelet_only":
-            raise ValueError("Format-version 3 is restricted to a Wavelet-only sweep.")
+            raise ValueError("Format-versions 3 and 4 are restricted to a Wavelet-only sweep.")
         wavelet_lambdas = tuple(float(v) for v in sweep.get("wavelet_lambdas", ()))
         wavelet_only_candidate_settings(wavelet_lambdas)
-        if wavelet_lambdas[0] != 0.005 or wavelet_lambdas[-1] != 0.03:
+        # Version 4 selects lambda under a new noise protocol, so its grid is
+        # not tied to the version-3 range of the unwhitened reassessment.
+        if format_version == 3 and (wavelet_lambdas[0] != 0.005 or wavelet_lambdas[-1] != 0.03):
             raise ValueError("GRE Wavelet lambdas must span the approved [0.005, 0.03] range.")
         if "llr_lambdas" in sweep or "llr_blocks" in sweep:
             raise ValueError("Wavelet-only sweep configuration must not contain LLR settings.")
@@ -837,7 +936,7 @@ def validate_config_document(config: Mapping[str, Any]) -> dict[str, Any]:
         raise ValueError("The approved GRE LIN/PAR sampling residue is [2, 0].")
     compression = config.get("coil_compression", {})
     virtual_coils = compression.get("virtual_coils")
-    expected_virtual_coils = 24 if format_version == 3 else VIRTUAL_COILS
+    expected_virtual_coils = 24 if format_version in {3, 4} else VIRTUAL_COILS
     if (
         compression.get("physical_coils") != 44
         or virtual_coils != expected_virtual_coils
@@ -858,7 +957,9 @@ def validate_config_document(config: Mapping[str, Any]) -> dict[str, Any]:
     ):
         raise ValueError("The approved shared echo-1 CSM calibration contract changed.")
     brain = config.get("brain_mask", {})
-    if (
+    if format_version == 4:
+        brain_settings = validate_synthstrip_brain_mask(brain)
+    elif (
         brain.get("source_case") != "native_r3x1"
         or brain.get("source_echo") != 1
         or not math.isclose(float(brain.get("fractional_intensity_threshold", math.nan)), 0.3)
@@ -916,9 +1017,27 @@ def validate_config_document(config: Mapping[str, Any]) -> dict[str, Any]:
         ):
             raise ValueError("reused_brain_mask requires an absolute path and SHA-256.")
         active_cases = {"native_r3x1": case_definitions()["native_r3x1"]}
+    elif format_version == 4:
+        case_ids = config.get("case_ids")
+        if (
+            not isinstance(case_ids, list)
+            or not case_ids
+            or len(set(case_ids)) != len(case_ids)
+            or not set(case_ids) <= set(NOISE_CONTROLLED_CASE_IDS)
+            or "native_r3x1" not in case_ids
+        ):
+            # native_r3x1 carries the echo-1 reference used for the brain mask.
+            raise ValueError(
+                f"format_version 4 case_ids must be a subset of {list(NOISE_CONTROLLED_CASE_IDS)} "
+                "that includes native_r3x1."
+            )
+        if "reused_brain_mask" in config:
+            raise ValueError("format_version 4 derives and approves its own brain mask.")
+        definitions = case_definitions(include_native_r3x3=True)
+        active_cases = {case_id: definitions[case_id] for case_id in case_ids}
     settings = (
         wavelet_only_candidate_settings(wavelet_lambdas)
-        if format_version == 3
+        if format_version in {3, 4}
         else coarse_candidate_settings()
     )
     return {
@@ -929,6 +1048,9 @@ def validate_config_document(config: Mapping[str, Any]) -> dict[str, Any]:
         "case_ids": list(active_cases),
         "case_definitions": {key: value.to_json() for key, value in active_cases.items()},
         "masks": {key: build_case_mask(value)[1] for key, value in active_cases.items()},
+        "format_version": int(format_version),
+        "noise": validate_noise_protocol(config.get("noise")) if format_version == 4 else None,
+        "brain_mask_settings": brain_settings if format_version == 4 else None,
         "virtual_coils": int(virtual_coils),
         "wavelet_lambdas": list(wavelet_lambdas),
         "candidate_settings": settings,

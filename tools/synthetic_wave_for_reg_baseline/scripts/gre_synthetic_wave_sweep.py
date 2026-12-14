@@ -73,6 +73,14 @@ from wave_retro_lr.bart_io import (  # noqa: E402
     sha256_file,
 )
 from wave_retro_lr.core import centered_fftn  # noqa: E402
+from wave_retro_lr.noise_prewhitening import prepare_noise_prewhitening  # noqa: E402
+from independent_noise_reference import (  # noqa: E402
+    air_mask_from_coil_images,
+    orthogonal_complement,
+    readout_noise_profile_from_air,
+    readout_shaped_noise,
+    recorrupted_pair,
+)
 from wave_retro_lr.retrospective import (  # noqa: E402
     resample_sensitivity_maps,
     synthesize_wave_from_no_wave_crop,
@@ -351,13 +359,21 @@ def _open_source_twix(path: Path) -> tuple[int, Any, Any, dict[str, Any]]:
     return index, measurement, image, metadata
 
 
-def _iter_source_chunks(image: Any, *, echo_index: int, partition_chunk: int) -> Iterator[tuple[int, int, np.ndarray]]:
+def _iter_source_chunks(
+    image: Any,
+    *,
+    echo_index: int,
+    partition_chunk: int,
+    coil_transform: np.ndarray | None = None,
+) -> Iterator[tuple[int, int, np.ndarray]]:
     """Yield centered 250x250 target chunks in coil-last layout.
 
     Args:
         image: Configured five-dimensional mapVBVD image stream.
         echo_index: Zero-based Eco dimension index.
         partition_chunk: Maximum PAR partitions per payload read.
+        coil_transform: Optional ``(44, 44)`` coil-last right-multiplication,
+            used for noise prewhitening before coil compression.
 
     Yields:
         Start, stop, and complex64 RO/LIN/PAR/COIL chunk.
@@ -369,8 +385,10 @@ def _iter_source_chunks(image: Any, *, echo_index: int, partition_chunk: int) ->
         expected = (256, 44, 256, stop - start)
         if raw.shape != expected or not np.isfinite(raw).all():
             raise ValueError(f"Source chunk has shape {raw.shape}; expected {expected}.")
-        cropped = raw[3:253, :, 3:253, :]
-        yield start, stop, np.transpose(cropped, (0, 2, 3, 1))
+        cropped = np.transpose(raw[3:253, :, 3:253, :], (0, 2, 3, 1))
+        if coil_transform is not None:
+            cropped = np.asarray(cropped @ coil_transform, dtype=np.complex64)
+        yield start, stop, cropped
 
 
 def _coil_basis(
@@ -379,6 +397,7 @@ def _coil_basis(
     virtual_coils: int,
     partition_chunk: int,
     readout_step: int,
+    coil_transform: np.ndarray | None = None,
 ) -> tuple[np.ndarray, dict[str, Any]]:
     """Estimate one shared physical-to-virtual basis from balanced echo covariances.
 
@@ -387,6 +406,8 @@ def _coil_basis(
         virtual_coils: Requested number of leading standard-PCA components.
         partition_chunk: Maximum PAR partitions per payload read.
         readout_step: Readout subsampling step used only for covariance estimation.
+        coil_transform: Optional prewhitening applied before PCA, so the basis
+            acts on whitened coils.
 
     Returns:
         Orthonormal compression basis and covariance diagnostics.
@@ -397,7 +418,9 @@ def _coil_basis(
     for echo in range(2):
         covariance = np.zeros((44, 44), dtype=np.complex128)
         rows = 0
-        for _, _, chunk in _iter_source_chunks(image, echo_index=echo, partition_chunk=partition_chunk):
+        for _, _, chunk in _iter_source_chunks(
+            image, echo_index=echo, partition_chunk=partition_chunk, coil_transform=coil_transform
+        ):
             design = np.ascontiguousarray(chunk[::readout_step]).reshape(-1, 44)
             usable = design[np.any(design != 0, axis=1)]
             covariance += usable.conj().T @ usable
@@ -427,6 +450,219 @@ def _coil_basis(
     }
 
 
+def _operator_cases(validated: Mapping[str, Any]) -> dict[str, Any]:
+    """Return the case grids that need a theoretical PSF.
+
+    Args:
+        validated: Resolved configuration metadata.
+
+    Returns:
+        All historical cases for format versions 1-3; for version 4 the
+        configured cases, which always include ``native_r3x1``.
+    """
+
+    if validated.get("format_version") != 4:
+        return case_definitions()
+    definitions = case_definitions(include_native_r3x3=True)
+    return {case_id: definitions[case_id] for case_id in validated["case_ids"]}
+
+
+def _prepare_noise_controlled_source(
+    config: Mapping[str, Any],
+    validated: Mapping[str, Any],
+    output: Path,
+    *,
+    source_path: Path,
+    image: Any,
+) -> dict[str, Any]:
+    """Prepare prewhitened sources and the optional independent-noise split.
+
+    Noise prewhitening uses ``prepare_noise_prewhitening`` from
+    ``tools/wave_retro_lr_recon/wave_retro_lr/noise_prewhitening.py`` (the
+    measured-data reconstruction implementation) on the TWIX noise-adjust
+    scan; standard PCA then acts on the whitened coils. The per-position noise
+    variance ``P(x)`` and the recorrupted split come from
+    ``independent_noise_reference.py``.
+
+    Args:
+        config: Validated private workflow configuration.
+        validated: Resolved version-4 configuration metadata.
+        output: ``preparation/source`` directory of the confirmed run root.
+        source_path: Fully sampled R1 source TWIX.
+        image: Opened mapVBVD image stream of ``source_path``.
+
+    Returns:
+        Source manifest without the TWIX identity fields, which the caller adds.
+
+    Raises:
+        ValueError: If the TWIX has no noise-adjust scan or the noise estimate
+            is inconsistent between echoes.
+    """
+
+    protocol = validated["noise"]
+    settings = config["coil_compression"]
+    virtual_coils = int(validated["virtual_coils"])
+    workers = int(config["runtime"]["fft_workers"])
+    plan = prepare_noise_prewhitening(source_path, 44, enabled=True)
+    if plan.covariance is None:
+        raise ValueError("Noise-controlled sweeps require a TWIX noise-adjust scan.")
+    whitening = (
+        np.asarray(plan.matrix, dtype=np.complex64)
+        if plan.matrix is not None
+        else np.eye(44, dtype=np.complex64)
+    )
+    basis, basis_metadata = _coil_basis(
+        image,
+        virtual_coils=virtual_coils,
+        partition_chunk=int(settings["partition_chunk"]),
+        readout_step=int(settings["readout_step"]),
+        coil_transform=whitening,
+    )
+    basis_path = output / "coil_basis.npy"
+    whitening_path = output / "noise_prewhitening_matrix.npy"
+    covariance_path = output / "noise_covariance_normalized.npy"
+    np.save(basis_path, basis, allow_pickle=False)
+    np.save(whitening_path, whitening, allow_pickle=False)
+    np.save(covariance_path, np.asarray(plan.covariance), allow_pickle=False)
+
+    # Whitened, compressed measured k-space for both echoes stays in memory:
+    # the noise profile is estimated from both before either split is drawn.
+    # The discarded whitened channels are kept only for that estimate.
+    complement = orthogonal_complement(basis)
+    profile_basis = basis if complement is None else complement
+    measured = []
+    discarded = []
+    for echo_index in range(len(ECHO_IDS)):
+        values = np.empty((*NATIVE_MATRIX, virtual_coils), dtype=np.complex64)
+        noise_channels = np.empty((*NATIVE_MATRIX, profile_basis.shape[1]), dtype=np.complex64)
+        for start, stop, chunk in _iter_source_chunks(
+            image,
+            echo_index=echo_index,
+            partition_chunk=int(settings["partition_chunk"]),
+            coil_transform=whitening,
+        ):
+            values[:, :, start:stop, :] = np.asarray(chunk @ basis, dtype=np.complex64)
+            noise_channels[:, :, start:stop, :] = np.asarray(chunk @ profile_basis, dtype=np.complex64)
+        if not np.isfinite(values).all():
+            raise ValueError(f"Whitened {ECHO_IDS[echo_index]} source is non-finite.")
+        measured.append(values)
+        discarded.append(noise_channels)
+
+    estimator = protocol["air_noise_profile"]
+    profiles = []
+    profile_records = []
+    for echo_index, values in enumerate(measured):
+        # Air is located on the signal-carrying retained channels; the noise
+        # variance is read from the discarded ones, where PCA leaves almost
+        # no object signal or ghosting.
+        images = centered_fftn(values, axes=(0, 1, 2), inverse=True, workers=workers)
+        air = air_mask_from_coil_images(
+            images,
+            threshold_fraction=float(estimator["threshold_fraction"]),
+            smoothing_voxels=int(estimator["smoothing_voxels"]),
+            dilation_voxels=int(estimator["dilation_voxels"]),
+        )
+        del images
+        noise_images = centered_fftn(discarded[echo_index], axes=(0, 1, 2), inverse=True, workers=workers)
+        profile, record = readout_noise_profile_from_air(
+            noise_images, air, smoothing_positions=int(estimator["smoothing_positions"])
+        )
+        del noise_images
+        profiles.append(profile)
+        profile_records.append({"echo_id": ECHO_IDS[echo_index], **record})
+    del discarded
+    ratio = profile_records[1]["mean_variance"] / profile_records[0]["mean_variance"]
+    if not 0.8 <= ratio <= 1.25:
+        raise ValueError(f"Echo noise estimates disagree (ratio {ratio:.3f}); check air-voxel contamination.")
+    # Both echoes share one receiver chain, so the noise profile is common;
+    # residual ghosts can only inflate an air estimate, hence the minimum.
+    noise_profile = np.minimum(profiles[0], profiles[1])
+    profile_path = output / "noise_profile_whitened_readout.npy"
+    np.save(profile_path, noise_profile, allow_pickle=False)
+
+    split = protocol["independent_reference"]
+    echoes = []
+    for echo_index, (echo_id, values) in enumerate(zip(ECHO_IDS, measured, strict=True)):
+        echo_dir = output / echo_id
+        echo_dir.mkdir(parents=True, exist_ok=True)
+        test_path = echo_dir / "no_wave_kspace.npy"
+        record: dict[str, Any] = {
+            "echo": echo_index + 1,
+            "echo_id": echo_id,
+            "te_s": ECHO_TIMES_S[echo_index],
+            "shape": [*NATIVE_MATRIX, virtual_coils],
+        }
+        if split is None:
+            np.save(test_path, values, allow_pickle=False)
+            record["content"] = "measured whitened compressed k-space (shared-noise reference design)"
+        else:
+            rng = np.random.default_rng([int(split["seed"]), echo_index])
+            noise = readout_shaped_noise(rng, values.shape, noise_profile)
+            test, reference = recorrupted_pair(values, noise, float(split["alpha"]))
+            del noise
+            reference_path = echo_dir / "independent_reference_kspace.npy"
+            np.save(test_path, test, allow_pickle=False)
+            np.save(reference_path, reference, allow_pickle=False)
+            record["content"] = "test source a = y + alpha z"
+            record["independent_reference"] = {
+                "content": "reference source b = y - z / alpha",
+                "path": str(reference_path),
+                "sha256": sha256_file(reference_path),
+                "l2_norm": float(np.linalg.norm(reference)),
+            }
+            record["noise_seed"] = [int(split["seed"]), echo_index]
+            del test, reference
+        test_values = np.load(test_path, mmap_mode="r", allow_pickle=False)
+        record.update(
+            {
+                "path": str(test_path),
+                "sha256": sha256_file(test_path),
+                "l2_norm": float(np.linalg.norm(test_values)),
+                "measured_l2_norm": float(np.linalg.norm(values)),
+            }
+        )
+        echoes.append(record)
+    del measured
+    return {
+        "format_version": 2,
+        "status": "complete",
+        "operation": "source",
+        "created_utc": utc_now(),
+        "config_sha256": validated["config_sha256"],
+        "source_to_native_operation": "centered logical k-space crop without image interpolation",
+        "source_to_native_crop_bounds_ro_lin_par": [[3, 253], [3, 253], [0, 72]],
+        "native_geometry": validated["geometry"],
+        "coil_basis": {
+            **basis_metadata,
+            "calibration_source": "both whitened fully sampled echoes with trace-balanced covariance",
+            "path": str(basis_path),
+            "sha256": sha256_file(basis_path),
+        },
+        "noise_protocol": {
+            "protocol": protocol,
+            "prewhitening": plan.record,
+            "prewhitening_matrix": file_identity(whitening_path),
+            "normalized_noise_covariance": file_identity(covariance_path),
+            "noise_profile": {
+                **file_identity(profile_path),
+                "content": "whitened per-voxel noise variance P(x) along the logical readout",
+                "combination": "per-position minimum of the two echo estimates",
+                "estimation_channels": (
+                    "retained virtual coils (no channel discarded)"
+                    if complement is None
+                    else f"{complement.shape[1]} whitened channels orthogonal to the retained PCA basis"
+                ),
+            },
+            "per_echo_profile_estimates": profile_records,
+            "echo2_to_echo1_mean_variance_ratio": ratio,
+            "test_noise_profile_factor": 1.0 if split is None else split["test_noise_variance_factor"],
+            "reference_noise_profile_factor": None if split is None else split["reference_noise_variance_factor"],
+            "reference_noise_independent_of_test": split is not None,
+        },
+        "echoes": echoes,
+    }
+
+
 def prepare_source(config: Mapping[str, Any], validated: Mapping[str, Any], root: Path) -> dict[str, Any]:
     """Prepare shared coil compression and two native-grid no-Wave sources.
 
@@ -451,6 +687,13 @@ def prepare_source(config: Mapping[str, Any], validated: Mapping[str, Any], root
     source_path = Path(str(config["inputs"]["source_twix"])).expanduser().resolve()
     source_record = file_identity(source_path)
     _, _, image, twix_metadata = _open_source_twix(source_path)
+    if validated.get("format_version") == 4:
+        manifest = _prepare_noise_controlled_source(
+            config, validated, output, source_path=source_path, image=image
+        )
+        manifest.update({"source_twix": source_record, "twix_metadata": twix_metadata})
+        write_json_atomic(manifest_path, manifest)
+        return manifest
     settings = config["coil_compression"]
     virtual_coils = int(validated["virtual_coils"])
     basis, basis_metadata = _coil_basis(
@@ -578,7 +821,7 @@ def prepare_operator(config: Mapping[str, Any], validated: Mapping[str, Any], ro
         trajectory_path = echo_dir / "trajectory.npz"
         np.savez(trajectory_path, delta_ky_index=delta_ky, delta_kz_index=delta_kz)
         case_records = {}
-        for case_id, case in case_definitions().items():
+        for case_id, case in _operator_cases(validated).items():
             psf = theoretical_psf(
                 delta_ky,
                 delta_kz,
@@ -1126,7 +1369,7 @@ def prepare_references(config: Mapping[str, Any], validated: Mapping[str, Any], 
         return reusable
     workers = int(config["runtime"]["fft_workers"])
     records = {}
-    active_cases = case_definitions()
+    active_cases = case_definitions(include_native_r3x3=True)
     for case_id in validated["case_ids"]:
         case = active_cases[case_id]
         maps_record = csm["lin_low_resolution"] if case_id == "lin_low_resolution_r3x2" else csm["native"]
@@ -1134,7 +1377,13 @@ def prepare_references(config: Mapping[str, Any], validated: Mapping[str, Any], 
         _, canonical_affine, geometry = _gre_nifti_geometry(config, case.matrix_ro_lin_par)
         case_echoes = {}
         for echo_index, echo_id in enumerate(ECHO_IDS):
-            native = np.load(source["echoes"][echo_index]["path"], mmap_mode="r", allow_pickle=False)
+            echo_source = source["echoes"][echo_index]
+            # With an independent-noise split the primary reference is built
+            # from the reference source b; the test source a (used for every
+            # reconstruction input) also yields the legacy shared-noise reference.
+            split = echo_source.get("independent_reference")
+            reference_path = split["path"] if split is not None else echo_source["path"]
+            native = np.load(reference_path, mmap_mode="r", allow_pickle=False)
             no_wave = crop_native_for_case(native, case)
             reference = _sense_direct_reference(no_wave, maps_base, workers=workers)
             echo_dir = output / case_id / echo_id
@@ -1161,6 +1410,18 @@ def prepare_references(config: Mapping[str, Any], validated: Mapping[str, Any], 
                 "phase_nifti": file_identity(phase_path),
                 "nifti_orientation": geometry,
             }
+            if split is not None:
+                test_source = np.load(echo_source["path"], mmap_mode="r", allow_pickle=False)
+                shared = _sense_direct_reference(
+                    crop_native_for_case(test_source, case), maps_base, workers=workers
+                )
+                shared_path = echo_dir / "shared_noise_direct_fft_complex.npy"
+                np.save(shared_path, shared, allow_pickle=False)
+                case_echoes[echo_id]["reference_source"] = "independent_noise_reference_kspace"
+                case_echoes[echo_id]["shared_noise_reference"] = {
+                    "complex": file_identity(shared_path),
+                    "source": "test source; its noise is shared with every reconstruction input",
+                }
         records[case_id] = {"geometry": case.to_json(), "nifti_geometry": geometry, "echoes": case_echoes}
     manifest = {
         "format_version": 1,
@@ -1386,6 +1647,245 @@ def prepare_brain_mask_candidate(
         "source_approved_mask_manifest": file_identity(source_manifest_path),
         "source_approved_mask": file_identity(source_mask_path),
         "source_approval": approval,
+        "orientation": orientation,
+        "qc_implementation": file_identity(SCRIPT_ROOT / "prepare_reference_brain_mask.py"),
+        "approved": False,
+    }
+    write_json_atomic(output / "manifest.json", manifest)
+    return manifest
+
+
+def _enhanced_dicom_volume(path: Path) -> tuple[np.ndarray, np.ndarray]:
+    """Load a multi-frame enhanced MR DICOM with its scanner geometry.
+
+    Args:
+        path: Enhanced MR Image Storage file with per-frame plane positions.
+
+    Returns:
+        Float32 volume in (column, row, frame) order with frames sorted along
+        the slice normal, and its voxel-to-RAS affine.
+    """
+
+    import pydicom
+
+    dataset = pydicom.dcmread(str(path))
+    frames = dataset.PerFrameFunctionalGroupsSequence
+    shared = dataset.SharedFunctionalGroupsSequence[0]
+
+    def group(name: str) -> Any:
+        """Return a functional group from the shared or first per-frame items."""
+
+        return getattr(shared, name, None) or getattr(frames[0], name)
+
+    orientation = np.asarray(group("PlaneOrientationSequence")[0].ImageOrientationPatient, dtype=float)
+    spacing = np.asarray(group("PixelMeasuresSequence")[0].PixelSpacing, dtype=float)
+    positions = np.asarray([frame.PlanePositionSequence[0].ImagePositionPatient for frame in frames], float)
+    row_direction, column_direction = orientation[:3], orientation[3:]
+    order = np.argsort(positions @ np.cross(row_direction, column_direction))
+    pixels = np.asarray(dataset.pixel_array, dtype=np.float32)[order]
+    positions = positions[order]
+    affine = np.eye(4)
+    affine[:3, 0] = row_direction * spacing[1]
+    affine[:3, 1] = column_direction * spacing[0]
+    affine[:3, 2] = (positions[-1] - positions[0]) / max(len(positions) - 1, 1)
+    affine[:3, 3] = positions[0]
+    # DICOM patient coordinates are LPS; NIfTI world coordinates are RAS.
+    return np.transpose(pixels, (2, 1, 0)), np.diag([-1.0, -1.0, 1.0, 1.0]) @ affine
+
+
+def _world_ncc(
+    reference: np.ndarray, reference_affine: np.ndarray, volume: np.ndarray, volume_affine: np.ndarray
+) -> float:
+    """Correlate two images at the world positions of the reference voxels.
+
+    Args:
+        reference: Reference magnitude array.
+        reference_affine: Reference voxel-to-world affine.
+        volume: Second magnitude array, linearly interpolated.
+        volume_affine: Second voxel-to-world affine.
+
+    Returns:
+        Normalized cross-correlation over reference voxels inside the volume.
+    """
+
+    from scipy.ndimage import map_coordinates
+
+    grid = np.stack(np.meshgrid(*[np.arange(n) for n in reference.shape], indexing="ij"), -1).reshape(-1, 3)
+    world = grid @ reference_affine[:3, :3].T + reference_affine[:3, 3]
+    voxels = (np.linalg.inv(volume_affine) @ np.c_[world, np.ones(len(world))].T)[:3]
+    sampled = map_coordinates(volume, voxels, order=1, cval=0.0)
+    inside = np.all((voxels >= 0) & (voxels <= (np.asarray(volume.shape)[:, None] - 1)), axis=0)
+    first = np.asarray(reference, dtype=np.float64).reshape(-1)[inside]
+    second = sampled[inside].astype(np.float64)
+    first -= first.mean()
+    second -= second.mean()
+    return float(first @ second / np.sqrt((first @ first) * (second @ second)))
+
+
+def _choose_synthstrip_orientation(
+    reference: np.ndarray, reference_affine: np.ndarray, volume: np.ndarray, volume_affine: np.ndarray
+) -> dict[str, Any]:
+    """Decide whether the reference must be point-inverted before SynthStrip.
+
+    The GRE NIfTI geometry reuses the measured-Wave axis convention. For the
+    product source this can yield an image reflected in all three axes, which
+    SynthStrip cannot segment. The scanner DICOM of the same acquisition fixes
+    the true anatomy, so the orientation with the higher world-space
+    correlation is used for SynthStrip only; the mask is mapped back.
+
+    Args:
+        reference: Canonical-RAS reference magnitude.
+        reference_affine: Its affine.
+        volume: Scanner DICOM magnitude of the same acquisition.
+        volume_affine: Its voxel-to-RAS affine.
+
+    Returns:
+        Both correlations and ``reverse_all_axes``.
+
+    Raises:
+        ValueError: If neither orientation matches the DICOM convincingly.
+    """
+
+    as_is = _world_ncc(reference, reference_affine, volume, volume_affine)
+    reversed_all = _world_ncc(reference[::-1, ::-1, ::-1], reference_affine, volume, volume_affine)
+    if max(as_is, reversed_all) < 0.6 or abs(as_is - reversed_all) < 0.2:
+        raise ValueError(
+            f"SynthStrip orientation is ambiguous (DICOM NCC {as_is:.3f} as is, {reversed_all:.3f} reversed)."
+        )
+    return {
+        "dicom_ncc_as_is": as_is,
+        "dicom_ncc_all_axes_reversed": reversed_all,
+        "reverse_all_axes": reversed_all > as_is,
+    }
+
+
+def prepare_synthstrip_brain_mask_candidate(
+    config: Mapping[str, Any], validated: Mapping[str, Any], root: Path
+) -> dict[str, Any]:
+    """Create a SynthStrip brain-mask candidate awaiting explicit user approval.
+
+    The candidate is computed by FreeSurfer ``mri_synthstrip`` on the canonical
+    RAS magnitude NIfTI of the native echo-1 reference. The mask is used only
+    for metrics; ``approve-brain-mask`` freezes it after visual review.
+
+    Args:
+        config: Validated private workflow configuration (format version 4).
+        validated: Resolved configuration metadata with SynthStrip settings.
+        root: Confirmed experiment run root.
+
+    Returns:
+        Candidate manifest with status ``candidate_awaiting_user_approval``, or
+        the existing approved manifest when the stage already completed.
+
+    Raises:
+        RuntimeError: If ``mri_synthstrip`` fails or writes no mask.
+        ValueError: If the mask is empty, full, or not on the reference grid.
+    """
+
+    import nibabel as nib
+    import shlex
+    from prepare_reference_brain_mask import make_mask_qc
+
+    settings = validated["brain_mask_settings"]
+    references = _require_complete(root, "references")
+    orientation = references["cases"]["native_r3x1"]["nifti_geometry"]
+    input_path = Path(references["cases"]["native_r3x1"]["echoes"]["echo-01"]["magnitude_nifti"]["path"])
+    output = root / "preparation" / "brain_mask"
+    reusable = _reuse_completed_operation(
+        output / "manifest.json",
+        validated,
+        allowed_statuses=("candidate_awaiting_user_approval", "complete"),
+    )
+    if reusable is not None:
+        return reusable
+    candidate_id = "synthstrip"
+    candidate_dir = output / "candidates" / candidate_id
+    candidate_dir.mkdir(parents=True, exist_ok=True)
+    mask_path = candidate_dir / "brain_mask_synthstrip_ras.nii.gz"
+    reference_image = nib.load(str(input_path))
+    reference_values = np.asarray(reference_image.dataobj, dtype=np.float32)
+    metadata = load_json(root / "metadata" / "manifest.json", "metadata manifest")
+    if metadata.get("status") != "complete":
+        raise ValueError("SynthStrip orientation check requires completed metadata validation.")
+    dicom_record = next(record for record in metadata["dicom_references"] if record["echo"] == 1)
+    dicom_volume, dicom_affine = _enhanced_dicom_volume(Path(dicom_record["path"]))
+    orientation_check = {
+        "dicom": file_identity(Path(dicom_record["path"])),
+        **_choose_synthstrip_orientation(reference_values, reference_image.affine, dicom_volume, dicom_affine),
+    }
+    del dicom_volume
+    synthstrip_input = input_path
+    if orientation_check["reverse_all_axes"]:
+        synthstrip_input = candidate_dir / "synthstrip_input_point_inverted_ras.nii.gz"
+        nib.save(nib.Nifti1Image(reference_values[::-1, ::-1, ::-1], reference_image.affine), synthstrip_input)
+    command = [
+        "mri_synthstrip",
+        "-i",
+        str(synthstrip_input),
+        "-m",
+        str(mask_path),
+        "-b",
+        repr(float(settings["border_mm"])),
+        "-t",
+        str(int(settings["threads"])),
+    ]
+    # SynthStrip only runs inside a sourced FreeSurfer environment.
+    script = (
+        f"export FREESURFER_HOME={shlex.quote(settings['freesurfer_home'])}; "
+        'source "$FREESURFER_HOME/SetUpFreeSurfer.sh" >/dev/null 2>&1; ' + shlex.join(command)
+    )
+    run = _run_logged(["bash", "-c", script], output / "synthstrip.log")
+    if not mask_path.is_file():
+        raise RuntimeError(f"mri_synthstrip wrote no mask; see {output / 'synthstrip.log'}")
+    mask_image = nib.load(str(mask_path))
+    mask = np.asarray(mask_image.dataobj) > 0.5
+    if orientation_check["reverse_all_axes"]:
+        mask = mask[::-1, ::-1, ::-1]
+    if (
+        mask.shape != reference_image.shape
+        or not np.allclose(mask_image.affine, reference_image.affine, atol=1e-4)
+        or not np.any(mask)
+        or np.all(mask)
+    ):
+        raise ValueError("SynthStrip mask is empty, full, or off the reference grid.")
+    binary_path = candidate_dir / "brain_mask_resampled_to_gre_ras.nii.gz"
+    nib.save(nib.Nifti1Image(mask.astype(np.uint8), reference_image.affine), binary_path)
+    qc_path = output / "qc" / f"brain_mask_candidate_{candidate_id}_overlay.png"
+    qc_path.parent.mkdir(parents=True, exist_ok=True)
+    qc = make_mask_qc(np.asarray(reference_image.dataobj), mask, qc_path)
+    voxel_volume_ml = float(np.prod(reference_image.header.get_zooms()[:3]) / 1000.0)
+    candidates = {
+        candidate_id: {
+            "candidate_id": candidate_id,
+            "method": "FreeSurfer mri_synthstrip on the native echo-1 R1 reference magnitude",
+            "postprocessing": {"kind": "none", "synthstrip_border_mm": settings["border_mm"]},
+            "candidate_mask": {
+                **file_identity(binary_path),
+                "voxel_count": int(mask.sum()),
+                "mask_fraction": float(mask.mean()),
+                "volume_ml": int(mask.sum()) * voxel_volume_ml,
+            },
+            "synthstrip_output": file_identity(mask_path),
+            "qc_figure": {**file_identity(qc_path), **qc},
+        }
+    }
+    manifest = {
+        "format_version": 1,
+        "status": "candidate_awaiting_user_approval",
+        "operation": "brain_mask",
+        "created_utc": utc_now(),
+        "config_sha256": validated["config_sha256"],
+        "candidate_grid_version": GRE_BRAIN_MASK_CANDIDATE_GRID_VERSION,
+        "candidate_ids": [candidate_id],
+        "candidates": candidates,
+        "candidate_method": {
+            "name": "synthstrip_on_r1_reference",
+            "freesurfer_home": settings["freesurfer_home"],
+            "command": run,
+            "usage": "metrics only; never a reconstruction input",
+            "input_orientation_check": orientation_check,
+        },
+        "input": file_identity(input_path),
         "orientation": orientation,
         "qc_implementation": file_identity(SCRIPT_ROOT / "prepare_reference_brain_mask.py"),
         "approved": False,
@@ -1974,7 +2474,7 @@ def prepare_cases(config: Mapping[str, Any], validated: Mapping[str, Any], root:
             native_mask_path, masks_dir / "brain_mask_lin_low_resolution.nii.gz"
         )
     case_records = {}
-    active_cases = case_definitions()
+    active_cases = case_definitions(include_native_r3x3=True)
     virtual_coils = int(validated["virtual_coils"])
     for case_id in validated["case_ids"]:
         case = active_cases[case_id]
@@ -2051,6 +2551,14 @@ def prepare_cases(config: Mapping[str, Any], validated: Mapping[str, Any], root:
                 "calibration_samples_merged_into_wave_kspace": False,
                 "measured_wave_samples_used": False,
             }
+            reference_record = references["cases"][case_id]["echoes"][echo_id]
+            if "shared_noise_reference" in reference_record:
+                manifest["shared_noise_reference"] = reference_record["shared_noise_reference"]
+            if source.get("noise_protocol") is not None:
+                manifest["noise_protocol"] = {
+                    key: source["noise_protocol"][key]
+                    for key in ("protocol", "noise_profile", "test_noise_profile_factor", "reference_noise_profile_factor")
+                }
             case_manifest = echo_dir / "manifest.json"
             write_json_atomic(case_manifest, manifest)
             case_echoes[echo_id] = {"path": str(case_manifest), "sha256": sha256_file(case_manifest)}
@@ -3197,6 +3705,32 @@ def _global_echo_metrics(
     }
 
 
+def _pooled_complex_metrics(per_echo_metrics: Sequence[Mapping[str, Any]]) -> dict[str, float]:
+    """Pool per-echo complex fidelity energies into two-echo metrics.
+
+    Args:
+        per_echo_metrics: Per-echo metric records containing the energies
+            written by ``_complex_fidelity_metrics``.
+
+    Returns:
+        Pooled complex NRMSE and, when every echo has an expected independent
+        reference-noise energy, its noise-removed estimate. Empty when the
+        records predate complex fidelity metrics.
+    """
+
+    if not per_echo_metrics or any("complex_error_energy_brain" not in m for m in per_echo_metrics):
+        return {}
+    error = sum(float(m["complex_error_energy_brain"]) for m in per_echo_metrics)
+    reference = sum(float(m["complex_reference_energy_brain"]) for m in per_echo_metrics)
+    pooled = {"global_complex_nrmse_brain": math.sqrt(error / reference)}
+    if all("expected_reference_noise_energy_brain" in m for m in per_echo_metrics):
+        noise = sum(float(m["expected_reference_noise_energy_brain"]) for m in per_echo_metrics)
+        pooled["global_complex_nrmse_brain_reference_noise_removed"] = math.sqrt(
+            max(error - noise, 0.0) / max(reference - noise, 1e-30)
+        )
+    return pooled
+
+
 def _data_consistency(
     candidate: np.ndarray,
     case: Mapping[str, Any],
@@ -3250,8 +3784,126 @@ def _data_consistency(
     }
 
 
+REFERENCE_KINDS = ("primary", "shared-noise")
+
+
+def _evaluation_name(sweep_name: str, reference_kind: str) -> str:
+    """Return the evaluation/figure directory name for one reference kind.
+
+    Args:
+        sweep_name: Coarse or fine sweep identifier.
+        reference_kind: ``primary`` (the case's direct-FFT reference; for a
+            noise-controlled split this is the independent reference) or
+            ``shared-noise`` (the test source itself, as in earlier sweeps).
+
+    Returns:
+        ``sweep_name`` for the primary reference, otherwise a suffixed name.
+    """
+
+    if reference_kind not in REFERENCE_KINDS:
+        raise ValueError(f"Reference kind must be one of {REFERENCE_KINDS}.")
+    return sweep_name if reference_kind == "primary" else f"{sweep_name}_shared_noise_reference"
+
+
+def _case_reference_path(case: Mapping[str, Any], reference_kind: str) -> Path:
+    """Return the complex reference NPY of one prepared case for a reference kind.
+
+    Args:
+        case: Prepared case/echo manifest.
+        reference_kind: ``primary`` or ``shared-noise``.
+
+    Returns:
+        Path of the complex reference image.
+
+    Raises:
+        ValueError: If a shared-noise reference is requested for a case without
+            an independent-noise split.
+    """
+
+    if reference_kind == "primary":
+        return Path(case["direct_fft_reference"]["complex"]["path"])
+    if "shared_noise_reference" not in case:
+        raise ValueError("Shared-noise evaluation requires an independent-noise split.")
+    return Path(case["shared_noise_reference"]["complex"]["path"])
+
+
+def _expected_reference_noise_energy(
+    case: Mapping[str, Any], brain: np.ndarray, reference_kind: str
+) -> float | None:
+    """Return the expected noise energy of an independent reference in the brain.
+
+    With prewhitened, orthonormally compressed coils the reference coil images
+    carry ``factor * P(x)`` noise per voxel and coil, so the SENSE direct-FFT
+    combination has variance ``factor * P(x) / sum_c |S_c|^2``.
+
+    Args:
+        case: Prepared case/echo manifest.
+        brain: Approved brain mask on the case grid.
+        reference_kind: ``primary`` or ``shared-noise``.
+
+    Returns:
+        Expected energy, or ``None`` when the reference noise is not
+        independent of the reconstruction input.
+    """
+
+    protocol = case.get("noise_protocol")
+    if reference_kind != "primary" or not protocol or protocol.get("reference_noise_profile_factor") is None:
+        return None
+    profile = np.load(protocol["noise_profile"]["path"], allow_pickle=False)
+    maps = open_cfl(case["bart_inputs"]["maps"]["base"])
+    energy = np.zeros(brain.shape, dtype=np.float64)
+    for coil in range(int(maps.shape[3])):
+        energy += np.abs(np.asarray(maps[:, :, :, coil, 0, ...]).squeeze()) ** 2
+    if profile.shape != (brain.shape[0],):
+        raise ValueError("Noise profile does not match the case readout dimension.")
+    support = brain & (energy > 1e-8)
+    variance = float(protocol["reference_noise_profile_factor"]) * profile[:, None, None] / np.where(
+        energy > 1e-8, energy, 1.0
+    )
+    return float(np.sum(variance[support]))
+
+
+def _complex_fidelity_metrics(
+    reference: np.ndarray, candidate: np.ndarray, brain: np.ndarray, noise_energy: float | None
+) -> dict[str, float]:
+    """Compute complex brain NRMSE and its reference-noise-removed estimate.
+
+    Args:
+        reference: Complex reference image.
+        candidate: Complex reconstruction on the restored scale.
+        brain: Approved brain mask.
+        noise_energy: Expected independent reference-noise energy in the brain,
+            or ``None`` when unavailable.
+
+    Returns:
+        Error/reference energies, complex NRMSE, and, with ``noise_energy``,
+        ``sqrt((E_err - E_n) / (E_ref - E_n))``, an unbiased-in-expectation
+        estimate of the NRMSE against the noise-free object.
+    """
+
+    error = np.asarray(candidate, dtype=np.complex128)[brain] - np.asarray(reference, dtype=np.complex128)[brain]
+    error_energy = float(np.vdot(error, error).real)
+    reference_energy = float(np.vdot(reference[brain], reference[brain]).real)
+    metrics = {
+        "complex_error_energy_brain": error_energy,
+        "complex_reference_energy_brain": reference_energy,
+        "complex_nrmse_brain": math.sqrt(error_energy / reference_energy),
+    }
+    if noise_energy is not None:
+        metrics["expected_reference_noise_energy_brain"] = noise_energy
+        metrics["complex_nrmse_brain_reference_noise_removed"] = math.sqrt(
+            max(error_energy - noise_energy, 0.0) / max(reference_energy - noise_energy, 1e-30)
+        )
+    return metrics
+
+
 def evaluate_sweep(
-    config: Mapping[str, Any], validated: Mapping[str, Any], root: Path, *, sweep_name: str
+    config: Mapping[str, Any],
+    validated: Mapping[str, Any],
+    root: Path,
+    *,
+    sweep_name: str,
+    reference_kind: str = "primary",
 ) -> dict[str, Any]:
     """Evaluate one manifest-backed sweep without candidate ranking.
 
@@ -3260,6 +3912,7 @@ def evaluate_sweep(
         validated: Resolved configuration metadata.
         root: Confirmed experiment run root.
         sweep_name: Coarse or fine sweep identifier.
+        reference_kind: ``primary`` or ``shared-noise`` reference.
 
     Returns:
         Completed evaluation manifest with no automatic selection.
@@ -3271,15 +3924,20 @@ def evaluate_sweep(
     sweep_path, sweep = _load_sweep(root, sweep_name)
     candidates = _candidate_documents(sweep)
     cases = _validated_case_manifests(root)
-    output = root / "evaluation" / sweep_name
+    output = root / "evaluation" / _evaluation_name(sweep_name, reference_kind)
     output.mkdir(parents=True, exist_ok=True)
     metric_records = []
     complex_cache: dict[tuple[str, str, str], np.ndarray] = {}
+    noise_energy_cache: dict[tuple[str, str], float | None] = {}
     for key, document in candidates.items():
         case_id, echo_id, name = key
         case = cases[(case_id, echo_id)]["manifest"]
-        reference = np.load(case["direct_fft_reference"]["complex"]["path"], allow_pickle=False)
+        reference = np.load(_case_reference_path(case, reference_kind), allow_pickle=False)
         brain = np.asarray(nib.load(case["brain_mask"]["path"]).dataobj) > 0.5
+        if (case_id, echo_id) not in noise_energy_cache:
+            noise_energy_cache[(case_id, echo_id)] = _expected_reference_noise_energy(
+                case, brain, reference_kind
+            )
         candidate = _complex_candidate(document)
         if candidate.shape != reference.shape or candidate.shape != brain.shape:
             raise ValueError(f"Evaluation geometry mismatch for {key}.")
@@ -3287,6 +3945,9 @@ def evaluate_sweep(
         phase_support = brain & (np.abs(reference) >= signal_threshold)
         metrics = {
             **_magnitude_metrics(reference, candidate, brain),
+            **_complex_fidelity_metrics(
+                reference, candidate, brain, noise_energy_cache[(case_id, echo_id)]
+            ),
             **circular_phase_metrics(reference, candidate, phase_support),
             **_data_consistency(candidate, case, workers=int(config["runtime"]["fft_workers"])),
         }
@@ -3313,8 +3974,8 @@ def evaluate_sweep(
         for name in sorted(names_echo1 & names_echo2):
             case1 = cases[(case_id, "echo-01")]["manifest"]
             case2 = cases[(case_id, "echo-02")]["manifest"]
-            reference1 = np.load(case1["direct_fft_reference"]["complex"]["path"], allow_pickle=False)
-            reference2 = np.load(case2["direct_fft_reference"]["complex"]["path"], allow_pickle=False)
+            reference1 = np.load(_case_reference_path(case1, reference_kind), allow_pickle=False)
+            reference2 = np.load(_case_reference_path(case2, reference_kind), allow_pickle=False)
             brain = np.asarray(nib.load(case1["brain_mask"]["path"]).dataobj) > 0.5
             threshold = 0.05 * float(np.percentile(np.abs(reference1[brain]), 99))
             support = brain & (np.abs(reference1) >= threshold) & (np.abs(reference2) >= threshold)
@@ -3363,6 +4024,7 @@ def evaluate_sweep(
         "format_version": 1,
         "status": "complete",
         "sweep": sweep_name,
+        "reference_kind": reference_kind,
         "created_utc": utc_now(),
         "sweep_manifest": {"path": str(sweep_path), "sha256": sha256_file(sweep_path)},
         "metrics": file_identity(metrics_path),
@@ -3391,12 +4053,13 @@ def _curve_key(setting: Mapping[str, Any]) -> tuple[str, int | None]:
     return method, block
 
 
-def plot_sweep(root: Path, *, sweep_name: str) -> dict[str, Any]:
+def plot_sweep(root: Path, *, sweep_name: str, reference_kind: str = "primary") -> dict[str, Any]:
     """Generate fixed-window images and curves without winner markers.
 
     Args:
         root: Confirmed experiment run root.
         sweep_name: Coarse or fine sweep identifier.
+        reference_kind: ``primary`` or ``shared-noise`` reference.
 
     Returns:
         Completed figure manifest bound to its evaluation.
@@ -3404,7 +4067,8 @@ def plot_sweep(root: Path, *, sweep_name: str) -> dict[str, Any]:
 
     import matplotlib.pyplot as plt
 
-    evaluation_path = root / "evaluation" / sweep_name / "evaluation_manifest.json"
+    evaluation_name = _evaluation_name(sweep_name, reference_kind)
+    evaluation_path = root / "evaluation" / evaluation_name / "evaluation_manifest.json"
     evaluation = load_json(evaluation_path, f"{sweep_name} evaluation manifest")
     if evaluation.get("status") != "complete" or evaluation.get("automatic_selection_performed") is not False:
         raise ValueError("Plotting requires a completed non-ranking evaluation.")
@@ -3416,18 +4080,25 @@ def plot_sweep(root: Path, *, sweep_name: str) -> dict[str, Any]:
         _, coarse = _load_sweep(root, "coarse")
         coarse_candidates = _candidate_documents(coarse)
     cases = _validated_case_manifests(root)
-    output = root / "figures" / sweep_name
+    output = root / "figures" / evaluation_name
     curves_dir = output / "metric_curves"
     images_dir = output / "fixed_window"
     curves_dir.mkdir(parents=True, exist_ok=True)
     images_dir.mkdir(parents=True, exist_ok=True)
     figures = []
-    curve_metrics = (
+    curve_metrics = [
         "nrmse_brain",
         "ssim_brain",
         "normalized_acquired_data_residual",
         "median_absolute_error_rad",
         "background_energy_fraction",
+    ]
+    # Complex fidelity is plotted only when the evaluation recorded it.
+    first_metrics = metrics_document["per_echo"][0]["metrics"] if metrics_document["per_echo"] else {}
+    curve_metrics.extend(
+        name
+        for name in ("complex_nrmse_brain", "complex_nrmse_brain_reference_noise_removed")
+        if name in first_metrics
     )
     case_ids = sorted({case_id for case_id, _ in cases})
     for case_id in case_ids:
@@ -3473,7 +4144,7 @@ def plot_sweep(root: Path, *, sweep_name: str) -> dict[str, Any]:
             plt.close(figure)
             figures.append(file_identity(curve_path))
             case = cases[(case_id, echo_id)]["manifest"]
-            reference = np.load(case["direct_fft_reference"]["complex"]["path"], allow_pickle=False)
+            reference = np.load(_case_reference_path(case, reference_kind), allow_pickle=False)
             window = float(np.percentile(np.abs(reference), 99.5))
             control_key = (case_id, echo_id, "fista_lambda-0")
             control_document = candidates.get(control_key) or coarse_candidates.get(control_key)
@@ -3810,12 +4481,15 @@ def evaluate_final_selection(root: Path) -> dict[str, Any]:
     return manifest
 
 
-def evaluate_shared_lambda(root: Path, *, sweep_name: str = "fine") -> dict[str, Any]:
+def evaluate_shared_lambda(
+    root: Path, *, sweep_name: str = "fine", reference_kind: str = "primary"
+) -> dict[str, Any]:
     """Evaluate echo-matched regularizer settings after pooling both GRE echoes.
 
     Args:
         root: Confirmed experiment run root.
         sweep_name: Coarse or fine sweep identifier.
+        reference_kind: ``primary`` or ``shared-noise`` reference.
 
     Returns:
         Completed non-ranking evaluation manifest for all shared-lambda curves.
@@ -3824,7 +4498,8 @@ def evaluate_shared_lambda(root: Path, *, sweep_name: str = "fine") -> dict[str,
     import csv
     import nibabel as nib
 
-    evaluation_path = root / "evaluation" / sweep_name / "evaluation_manifest.json"
+    evaluation_name = _evaluation_name(sweep_name, reference_kind)
+    evaluation_path = root / "evaluation" / evaluation_name / "evaluation_manifest.json"
     evaluation = load_json(evaluation_path, f"{sweep_name} evaluation manifest")
     sweep_path, sweep = _load_sweep(root, sweep_name)
     convention_audit = _audit_evaluation_bart_convention(evaluation, sweep)
@@ -3860,7 +4535,7 @@ def evaluate_shared_lambda(root: Path, *, sweep_name: str = "fine") -> dict[str,
         phase_supports = []
         for echo_id in ECHO_IDS:
             case = cases[(case_id, echo_id)]["manifest"]
-            reference = np.load(case["direct_fft_reference"]["complex"]["path"], allow_pickle=False)
+            reference = np.load(_case_reference_path(case, reference_kind), allow_pickle=False)
             brain = np.asarray(nib.load(case["brain_mask"]["path"]).dataobj) > 0.5
             threshold = 0.05 * float(np.percentile(np.abs(reference[brain]), 99))
             references.append(reference)
@@ -3891,6 +4566,9 @@ def evaluate_shared_lambda(root: Path, *, sweep_name: str = "fine") -> dict[str,
                 [record["metrics"] for record in echo_metric_records],
                 [float(document["input_kspace_norm_for_restoration"]) for document in documents],
             )
+            global_metrics.update(
+                _pooled_complex_metrics([record["metrics"] for record in echo_metric_records])
+            )
             records.append(
                 {
                     "case_id": case_id,
@@ -3914,7 +4592,7 @@ def evaluate_shared_lambda(root: Path, *, sweep_name: str = "fine") -> dict[str,
 
     if not records:
         raise ValueError(f"No positive echo-matched candidates exist in the {sweep_name} sweep.")
-    output = root / "evaluation" / f"{sweep_name}_shared_lambda"
+    output = root / "evaluation" / f"{evaluation_name}_shared_lambda"
     output.mkdir(parents=True, exist_ok=True)
     metrics_path = output / "metrics.json"
     write_json_atomic(
@@ -3929,7 +4607,9 @@ def evaluate_shared_lambda(root: Path, *, sweep_name: str = "fine") -> dict[str,
                 "phase_metrics": "concatenate reference-supported circular phase errors from both echoes",
                 "ssim": "equal arithmetic mean of the two echo-specific brain SSIM values",
                 "data_residual": "pool squared residuals using measured k-space L2 norms",
+                "complex_nrmse": "pool complex error, reference, and expected reference-noise energies over both echoes",
             },
+            "reference_kind": reference_kind,
             "record_count": len(records),
             "records": records,
         },
@@ -3976,18 +4656,22 @@ def evaluate_shared_lambda(root: Path, *, sweep_name: str = "fine") -> dict[str,
         "metrics_csv": file_identity(csv_path),
         "case_count": len(case_ids),
         "setting_count_per_case": len(records) // len(case_ids),
+        "reference_kind": reference_kind,
         "automatic_selection_performed": False,
     }
     write_json_atomic(output / "evaluation_manifest.json", manifest)
     return manifest
 
 
-def plot_shared_lambda(root: Path, *, sweep_name: str = "fine") -> dict[str, Any]:
+def plot_shared_lambda(
+    root: Path, *, sweep_name: str = "fine", reference_kind: str = "primary"
+) -> dict[str, Any]:
     """Plot global two-echo metrics for each regularizer curve.
 
     Args:
         root: Confirmed experiment run root.
         sweep_name: Coarse or fine sweep identifier.
+        reference_kind: ``primary`` or ``shared-noise`` reference.
 
     Returns:
         Completed figure manifest with one curve panel set per geometry.
@@ -3995,13 +4679,14 @@ def plot_shared_lambda(root: Path, *, sweep_name: str = "fine") -> dict[str, Any
 
     import matplotlib.pyplot as plt
 
-    evaluation_path = root / "evaluation" / f"{sweep_name}_shared_lambda" / "evaluation_manifest.json"
+    evaluation_name = _evaluation_name(sweep_name, reference_kind)
+    evaluation_path = root / "evaluation" / f"{evaluation_name}_shared_lambda" / "evaluation_manifest.json"
     evaluation = load_json(evaluation_path, "shared-lambda evaluation manifest")
     if evaluation.get("status") != "complete" or evaluation.get("automatic_selection_performed") is not False:
         raise ValueError("Shared-lambda plotting requires a complete non-ranking evaluation.")
     _verify_embedded_hashes(evaluation)
     metrics = load_json(Path(evaluation["metrics"]["path"]), "shared-lambda metrics")
-    output = root / "figures" / f"{sweep_name}_shared_lambda"
+    output = root / "figures" / f"{evaluation_name}_shared_lambda"
     output.mkdir(parents=True, exist_ok=True)
     specifications = (
         ("global", "global_magnitude_nrmse_brain", "Global magnitude NRMSE ↓"),
@@ -4017,6 +4702,21 @@ def plot_shared_lambda(root: Path, *, sweep_name: str = "fine") -> dict[str, Any
         ("cross", "wrapped_delta_b0_mae_hz", "Wrapped ΔB0 MAE (Hz) ↓"),
         ("cross", "magnitude_ratio_mad", "Magnitude-ratio MAD ↓"),
     )
+    complex_specifications = tuple(
+        spec
+        for spec in (
+            ("global", "global_complex_nrmse_brain", "Global complex NRMSE ↓"),
+            (
+                "global",
+                "global_complex_nrmse_brain_reference_noise_removed",
+                "Global complex NRMSE, reference noise removed ↓",
+            ),
+        )
+        if metrics["records"] and spec[1] in metrics["records"][0]["global_metrics"]
+    )
+    # Complex fidelity leads the panel set when it exists.
+    specifications = complex_specifications + specifications
+    rows = math.ceil(len(specifications) / 3)
     figures = []
     case_ids = sorted({record["case_id"] for record in metrics["records"]})
     for case_id in case_ids:
@@ -4031,8 +4731,10 @@ def plot_shared_lambda(root: Path, *, sweep_name: str = "fine") -> dict[str, Any
                 key=lambda record: float(record["shared_setting"]["lambda"]),
             )
             lambdas = [float(record["shared_setting"]["lambda"]) for record in records]
-            figure, axes = plt.subplots(4, 3, figsize=(15, 16), squeeze=False)
-            for axis, (source, name, label) in zip(axes.flat, specifications, strict=True):
+            figure, axes = plt.subplots(rows, 3, figsize=(15, 4 * rows), squeeze=False)
+            for axis in axes.flat[len(specifications):]:
+                axis.axis("off")
+            for axis, (source, name, label) in zip(axes.flat, specifications):
                 key = "global_metrics" if source == "global" else "cross_echo_metrics"
                 axis.plot(lambdas, [float(record[key][name]) for record in records], marker="o")
                 axis.set_xscale("log")
@@ -4111,6 +4813,15 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--decision", choices=("approve", "reject"))
     parser.add_argument("--brain-mask-candidate")
     parser.add_argument("--brain-mask-source-manifest", type=Path)
+    parser.add_argument(
+        "--reference",
+        choices=REFERENCE_KINDS,
+        default="primary",
+        help=(
+            "Evaluation reference: the case's direct-FFT reference (independent-noise "
+            "reference for format-version-4 splits) or the shared-noise test source."
+        ),
+    )
     return parser
 
 
@@ -4144,7 +4855,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         "prepare-cases": prepare_cases,
         "prepare-reused-r3x3": prepare_reused_r3x3_case,
     }
-    if args.operation == "prepare-brain-mask":
+    if args.operation == "prepare-brain-mask" and validated.get("format_version") == 4:
+        result = prepare_synthstrip_brain_mask_candidate(config, validated, root)
+    elif args.operation == "prepare-brain-mask":
         result = prepare_brain_mask_candidate(
             config,
             validated,
@@ -4184,11 +4897,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     elif args.operation == "evaluate":
         if args.sweep is None:
             raise ValueError("evaluate requires --sweep coarse or fine.")
-        result = evaluate_sweep(config, validated, root, sweep_name=args.sweep)
+        result = evaluate_sweep(
+            config, validated, root, sweep_name=args.sweep, reference_kind=args.reference
+        )
     elif args.operation == "plot":
         if args.sweep is None:
             raise ValueError("plot requires --sweep coarse or fine.")
-        result = plot_sweep(root, sweep_name=args.sweep)
+        result = plot_sweep(root, sweep_name=args.sweep, reference_kind=args.reference)
     elif args.operation == "record-refinement":
         if args.review is None:
             raise ValueError("record-refinement requires --review.")
@@ -4200,9 +4915,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     elif args.operation == "evaluate-selection":
         result = evaluate_final_selection(root)
     elif args.operation == "evaluate-shared-lambda":
-        result = evaluate_shared_lambda(root, sweep_name=args.sweep or "fine")
+        result = evaluate_shared_lambda(
+            root, sweep_name=args.sweep or "fine", reference_kind=args.reference
+        )
     elif args.operation == "plot-shared-lambda":
-        result = plot_shared_lambda(root, sweep_name=args.sweep or "fine")
+        result = plot_shared_lambda(
+            root, sweep_name=args.sweep or "fine", reference_kind=args.reference
+        )
     else:
         raise AssertionError(f"Unhandled operation: {args.operation}")
     print(json.dumps({"operation": args.operation, "status": result.get("status")}, indent=2))

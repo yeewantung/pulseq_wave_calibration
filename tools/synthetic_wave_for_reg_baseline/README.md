@@ -45,6 +45,15 @@ for magnitude, phase, inter-echo scaling, and delta-B0 behavior. The measured
 GRE VCC24 normal launcher consumes this decision as
 `wavelet_selected_vcc24`; it is not extrapolated to retrospective geometries.
 
+## Prewhitened noise-controlled GRE reassessment
+
+`scripts/run_gre_noise_controlled_wavelet_sweep.sh` reruns the GRE Wavelet
+sweep on the prewhitened R1 source. A recorrupted split gives the
+reconstruction input and the reference independent noise, and native R3x1 and
+R3x3 come from one source. The run pauses once for approval of the SynthStrip
+brain mask. The design, noise model, and outputs are described in
+[`synthetic_gre_noise_controlled_sweep.md`](docs/synthetic_gre_noise_controlled_sweep.md).
+
 ## Two-echo synthetic-Wave GRE regularization sweep
 
 `gre_synthetic_wave_sweep.py` is the stage-oriented experiment entry point for
