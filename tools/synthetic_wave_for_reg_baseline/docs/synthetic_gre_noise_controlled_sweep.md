@@ -70,10 +70,16 @@ See `configs/gre_noise_controlled_wavelet_sweep.example.json`. Version 4:
 - derives its own metrics-only brain mask with FreeSurfer `mri_synthstrip` on
   the native echo-1 reference, which must be approved before cases are
   prepared. SynthStrip depends on the world orientation, so the stage first
-  correlates the reference with the scanner echo-1 DICOM in world space. If
-  the all-axes-reversed reference matches better, SynthStrip runs on that
-  copy and the mask is reversed back. Both correlations are recorded in the
-  mask manifest;
+  correlates the reference with the scanner echo-1 DICOM in world space. Under
+  the legacy NIfTI convention, if the all-axes-reversed reference matches
+  better, SynthStrip runs on that copy and the mask is reversed back. Under
+  the `product_adjgre` convention the reference must match as stored; a
+  reversal is refused as a geometry error (see
+  [GRE NIfTI orientation](#gre-nifti-orientation)). Both correlations are
+  recorded in the mask manifest;
+- selects the NIfTI array-axis convention with the optional
+  `nifti_array_axis_convention` field (`product_adjgre` in the example;
+  absent means the legacy convention);
 - allows any increasing positive Wavelet grid, one lambda shared by both
   echoes, plus the FISTA-r0 control.
 
@@ -113,13 +119,147 @@ No candidate is selected automatically. Values from this protocol are not
 interchangeable with the unwhitened entries of
 [`regularization_selection_registry.md`](regularization_selection_registry.md).
 
-## Known geometry issue
+## Case extensions
 
-`_gre_nifti_geometry` applies the measured-Wave GRE axis convention
-(`GRE_AFFINE_AXIS_FLIPS`) to images reconstructed from the product source.
-On the 2026-08-21 AdjGre source the resulting canonical-RAS NIfTI is the
-point inversion of the scanner DICOM: world-space NCC 0.28 as exported versus
-0.89 with all three axes reversed (single-axis reversals 0.28-0.38). Metrics,
-masks, and selections operate in logical array space and are unaffected; the
-exported NIfTI orientation and SynthStrip input are. The global policy is
-unchanged pending review.
+A case extension adds cases to a finished run without changing any of its
+files. The `r3x2_cases` extension adds `native_r3x2` and
+`lin_low_resolution_r3x2`. Its configuration is the run's configuration plus
+one block:
+
+```json
+"case_extension": {
+  "name": "r3x2_cases",
+  "case_ids": ["native_r3x2", "lin_low_resolution_r3x2"],
+  "base_config": {"path": "/abs/path/base.local.json", "sha256": "<sha256 of that file>"},
+  "additional_wavelet_lambdas": []
+}
+```
+
+Everything outside the block must equal the bound base configuration, so the
+solver, lambda grid, noise protocol, CSM, and NIfTI convention are the run's
+own. Running the same `run_gre_noise_controlled_wavelet_sweep.sh` with this
+configuration calls `prepare-case-extension`, then `reconstruct`,
+`export-nifti`, `evaluate`, and `plot` for both reference kinds with
+`--sweep coarse_r3x2_cases`. Base-run stages are refused under an extension
+configuration, and extension stages are refused under a base configuration.
+
+Inputs and their checks:
+
+- Noise. The extension reads the run's prepared test source `a` and
+  reference `b` and never draws `z` again. Each stage manifest must still
+  hash to the value that the run's `prepare-cases` recorded, and every
+  consumed payload must match its recorded SHA-256. On the native grid, every
+  acquired `native_r3x2` Wave sample is checked bitwise against
+  `native_r3x1`, since R3x2 is a subset of the R3x1 lattice.
+- Operator. The PSF is recomputed from the run's stored trajectories. The
+  native PSF must first reproduce the run's own PSF bitwise. The LR PSF is the
+  same theoretical PSF on the 148-line grid.
+- CSM. The LR maps are the run's `csm.lin_low_resolution` maps: the native
+  ESPIRiT maps resampled to the LIN-cropped grid. No new `ecalib` runs.
+- References and mask. LR references are direct FFTs of the LIN-cropped `a`
+  and `b` with the LR maps. The LR metrics mask is the nearest-neighbour
+  mapping (`_map_mask_to_lr`) of the approved native mask, as in formats 1-3.
+  Because it is a deterministic function of the approved mask, it needs no
+  separate approval.
+- Expected reference-noise energy. The LR case crops LIN only, so the
+  orthonormal FFT keeps the per-voxel noise variance `factor * P(x)`. The
+  removed energy is again `factor * P(x) / sum_c |S_c|^2`, now with the LR
+  maps. It does not depend on the reconstruction's acceleration, because the
+  reference is fully sampled.
+
+Outputs (all new paths below the run root):
+
+| Path | Content |
+| --- | --- |
+| `preparation/r3x2_cases/` | extension manifest, per-case inputs (LR PSF, references, mask), case manifests |
+| `run_manifest_r3x2_cases.json` | extension run manifest, bound to the base run and cases manifests by SHA-256 |
+| `reconstructions/coarse_r3x2_cases/` | BART jobs (16 settings x 2 echoes x 2 cases) |
+| `evaluation/coarse_r3x2_cases*`, `figures/coarse_r3x2_cases*` | per-echo and shared-lambda metrics and plots, both reference kinds |
+| `logs/r3x2_cases_<UTC>.log` | runner log with per-stage time and peak resident memory |
+
+Provenance. The extension manifest binds the base configuration, every base
+stage manifest, the run manifest, and the consumed payloads by SHA-256. The
+code that made the reused base artifacts is recorded only as history
+(`base_implementation`: the recorded hashes and whether they equal git HEAD
+or the working tree). That record has no path/hash pair, so later code
+changes do not block the reuse. Reuse is gated by the data hashes instead.
+The code that writes the extension (`implementation`) is path-bound, and it
+is verified again whenever a completed extension preparation is reused.
+
+The extension grid can be widened with `additional_wavelet_lambdas`. Values
+are added to the run's grid, never repeated, and only the new jobs run. On a
+shared host, `GRE_HEAVY_STAGE_LOCK` (a `flock` file around the preparation)
+and `GRE_MIN_FREE_GPU_MIB` (free GPU memory required before each BART job)
+can be set in the launcher.
+
+`scripts/compare_noise_controlled_runs.py --evaluation-stem coarse
+--evaluation-stem coarse_r3x2_cases` combines the run's cases and the
+extension's cases in one comparison. With four cases the headline figure is a
+2 x 2 grid. The minima table includes the evaluation stem and the penalties of
+`--previous-lambda` and of the FISTA-r0 control, measured against the grid
+minimum.
+
+## GRE NIfTI orientation
+
+### Legacy convention
+
+`_gre_nifti_geometry` originally applied the measured Pulseq Wave-GRE affine
+flips (`GRE_AFFINE_AXIS_FLIPS = (False, True, False)` for the readout, phase,
+and partition array axes) to images reconstructed from the product AdjGre
+source. On the 2026-08-21 source the resulting canonical-RAS NIfTI is the
+point inversion of the scanner DICOM: world-space NCC 0.278 (echo 1) and
+0.315 (echo 2) as exported, versus 0.895 and 0.890 with all three axes
+reversed; single-axis reversals give 0.28-0.44. The record's claim
+`opposite_all_three_physical_directions_rejected` is wrong for this source.
+Metrics, masks, and selections operate in logical array space and are
+unaffected; exported NIfTI orientation, QC figures, and the SynthStrip input
+are.
+
+### Product AdjGre convention
+
+`"nifti_array_axis_convention": "product_adjgre"` complements all three flips,
+`(True, False, True)`. Because the upstream affine flips each axis about the
+FOV centre, the voxel grid and the canonical-RAS affine are unchanged (to
+1e-14 mm) and the canonical array is exactly the legacy array reversed along
+all three axes. It is not only hard-coded: before any reference NIfTI is
+written, the references stage correlates every case/echo reference with the
+same-echo scanner DICOM for all eight canonical-axis reversals. The stored
+orientation must reach NCC >= 0.6 and beat every alternative by >= 0.1,
+otherwise the stage raises. On the 2026-08-21 source the stored orientation
+gives 0.895/0.890 (echo 1/2); the closest alternative is the left-right
+mirror at 0.701/0.711, and every other reversal is <= 0.45. The full table is
+stored as `dicom_orientation_check` in each reference record and copied into
+the case manifests; `export-nifti` refuses product-convention cases without a
+passing check. The SynthStrip stage finds the reference correct as stored and
+does not use the reversal workaround.
+
+The corrected image still carries a small residual translation: shifting it
+by about -0.5, -1.3, and -0.9 voxels (-0.4, -1.1, -2.2 mm) along R, A, and S
+raises the echo-1 NCC from 0.895 to 0.995. This sub-voxel to one-voxel origin
+offset is not an orientation error and is not corrected here.
+
+### Compatibility contract
+
+- A configuration without the field resolves to `measured_wave_legacy`.
+  Legacy geometry records are written byte-for-byte as before (no new keys),
+  so existing references, NIfTIs, affines, and export signatures are
+  reproduced exactly. Recomputing the legacy geometry for both 2026-08-21
+  noise-controlled runs reproduces their recorded geometry records and
+  stored reference NIfTI arrays exactly.
+- Records without `array_axis_convention` are legacy. Product records carry
+  `array_axis_convention` in every `nifti_geometry`/`nifti_orientation`, in
+  the references `orientation_policy`, and therefore in brain-mask, case, and
+  export-signature manifests.
+- The references, SynthStrip, mask-approval, case, and export stages refuse
+  a run root whose recorded convention differs from the configured one. A
+  convention change always needs a new run root; existing outputs are never
+  re-oriented.
+- The field is accepted only by format-version 4. Formats 1-3 reuse
+  artifacts written under the legacy geometry and stay on it.
+- Independently of the convention, `prepare-cases` binds the SHA-256 of
+  `gre_synthetic_wave.py` and `gre_synthetic_wave_sweep.py` in its manifest.
+  Any later edit to those scripts makes a completed `prepare-cases` stage
+  refuse reuse; the other stages resume normally.
+- A legacy run is corrected afterwards, without re-reconstruction, by
+  reversing all three axes of its canonical-RAS NIfTI arrays and keeping the
+  affine.

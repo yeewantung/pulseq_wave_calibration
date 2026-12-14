@@ -44,6 +44,8 @@ User review independently retained the shared GRE VCC24 native-R3x1
 for magnitude, phase, inter-echo scaling, and delta-B0 behavior. The measured
 GRE VCC24 normal launcher consumes this decision as
 `wavelet_selected_vcc24`; it is not extrapolated to retrospective geometries.
+Since 2026-12-14 this unwhitened value applies only to measured trees
+prepared with `--no-noise-prewhitening`.
 
 ## Prewhitened noise-controlled GRE reassessment
 
@@ -53,6 +55,44 @@ reconstruction input and the reference independent noise, and native R3x1 and
 R3x3 come from one source. The run pauses once for approval of the SynthStrip
 brain mask. The design, noise model, and outputs are described in
 [`synthetic_gre_noise_controlled_sweep.md`](docs/synthetic_gre_noise_controlled_sweep.md).
+
+`scripts/compare_noise_controlled_runs.py` compares finished runs made at
+different alpha. It reads only their evaluation tables and writes, under each
+`--output-root`, `figures/alpha_comparison/` (a headline figure with the
+unbiased complex metric and an all-panels figure) and
+`evaluation/alpha_comparison/` (grid and log-parabola refined minima plus a
+manifest with input hashes). Existing output is never overwritten, and no
+parameter is selected.
+
+At alpha 0.6, which matches the clinical normalized noise, the pooled complex
+brain NRMSE with reference noise removed has its grid optimum at Wavelet
+`1.5e-2` for native R3x1 (refined `0.0151`) and `1.75e-2` for native R3x3
+(refined `0.0173`). The alpha-1.2 check scales both by 1.32-1.38, as predicted
+by lambda proportional to noise. Measured GRE now prewhitens by default and
+uses `1.5e-2` as `wavelet_selected_prewhitened_vcc24`; the retrospective
+Wavelet value stays `1.5e-2` (+0.25% at R3x3). The prewhitened R3x2 cases
+give `1.5e-2` for native R3x2 (refined `0.0151`, the R3x1 optimum) and `1e-2`
+for LIN-low-resolution R3x2 (refined `0.0110`; `1.5e-2` costs +0.66%). The
+rows and hashes are in the [registry](docs/regularization_selection_registry.md).
+
+A configuration with a `case_extension` block (see the noise-controlled sweep
+doc) adds `native_r3x2` and `lin_low_resolution_r3x2` to a finished run. It
+reuses the run's noise split, operator, maps, references, and approved mask
+read-only after hash verification, and writes only new `*_r3x2_cases` paths.
+`compare_noise_controlled_runs.py --evaluation-stem coarse --evaluation-stem
+coarse_r3x2_cases --name alpha_comparison_all_cases` compares all four cases
+in one figure.
+
+**GRE NIfTI orientation.** Format-version-4 GRE sweep configurations accept
+`"nifti_array_axis_convention": "product_adjgre"`, which the example config
+sets. It exports canonical-RAS NIfTIs whose orientation is checked against the
+same-echo scanner DICOM (all eight axis reversals, world-space NCC) before any
+reference is written. Configurations without the field keep the legacy
+measured-Wave convention, which is a point inversion for the product AdjGre
+source, so existing run roots reproduce their outputs exactly. A run root never
+mixes conventions; switching needs a new run root. To correct a legacy GRE
+NIfTI after the fact, reverse all three array axes and keep the affine. See
+[GRE NIfTI orientation](docs/synthetic_gre_noise_controlled_sweep.md#gre-nifti-orientation).
 
 ## Two-echo synthetic-Wave GRE regularization sweep
 

@@ -32,8 +32,13 @@ Status on 2026-12-14:
   unwhitened `vccN` tree is refused unless `--no-noise-prewhitening` selects
   its legacy contract. See
   `../wave_retro_lr_recon/docs/gre_noise_prewhitening_default.md`.
-- The prewhitened GRE native-R3x2 and LIN-low-resolution-R3x2 evaluations are
-  pending.
+- The prewhitened GRE R3x2 cases were added to both alpha roots on
+  2026-12-14 as a case extension (`case_extension` config block; same noise
+  split, operator, maps, references, and approved mask, read-only after hash
+  verification). Native R3x2 has the R3x1 optimum `1.5e-2`;
+  LIN-low-resolution R3x2 has `1e-2` (`1.5e-2` costs +0.66%). FISTA-r0, the
+  retrospective default, costs 5-11% per echo at R3x2 and 16-21% at R3x3;
+  changing that default is the user's decision.
 - The MPRAGE prewhitened sweep contract and reassessment are pending, so
   measured MPRAGE prewhitening stays opt-in. Use the recorrupted-split design
   for MPRAGE too: in the GRE runs, a shared-noise reference biased lambda low

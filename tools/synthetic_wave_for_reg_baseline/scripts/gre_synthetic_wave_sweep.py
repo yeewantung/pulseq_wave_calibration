@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import importlib.util
+import itertools
 import json
 import math
 import os
@@ -25,7 +26,18 @@ REPOSITORY_ROOT = TOOL_ROOT.parents[1]
 RETRO_TOOL_ROOT = REPOSITORY_ROOT / "tools" / "wave_retro_lr_recon"
 GRE_ORIENTATION_POLICY_VERSION = 3
 GRE_LOGICAL_AXIS_ROLES = ("readout", "phase", "slice")
+# Legacy affine flips copied from the measured Pulseq Wave-GRE convention; kept
+# unchanged so that existing GRE runs keep their exact geometry.
 GRE_AFFINE_AXIS_FLIPS = (False, True, False)
+# Product AdjGre TWIX arrays: the legacy flips complemented on every axis. The
+# canonical-RAS result is the point inversion of the legacy export on the same
+# voxel grid and matches the scanner DICOM (world-space NCC check below).
+GRE_PRODUCT_ADJGRE_AFFINE_AXIS_FLIPS = (True, False, True)
+# A DICOM-verified reference must correlate with the scanner DICOM at least
+# this well as stored, and beat every other axis reversal by the margin. Left-
+# right reversals of a near-symmetric head differ least (~0.19 on the source).
+GRE_DICOM_ORIENTATION_MIN_NCC = 0.6
+GRE_DICOM_ORIENTATION_MIN_MARGIN = 0.1
 GRE_BRAIN_MASK_CANDIDATE_GRID_VERSION = 4
 GRE_PRIOR_MASK_CANDIDATE_ID = "prior_approved_mprage_f0p59_d1"
 GRE_PRIOR_MASK_ANTERIOR_D1_CANDIDATE_ID = "prior_approved_mprage_f0p59_d1_anterior-d1"
@@ -35,12 +47,17 @@ if str(RETRO_TOOL_ROOT) not in sys.path:
     sys.path.insert(0, str(RETRO_TOOL_ROOT))
 
 from gre_synthetic_wave import (  # noqa: E402
+    CASE_EXTENSION_CASE_IDS,
+    CASE_EXTENSION_FIELD,
     COARSE_LAMBDAS,
     ECHO_IDS,
     ECHO_TIMES_S,
     EXTENDED_READOUT,
+    LEGACY_NIFTI_ARRAY_AXIS_CONVENTION,
     LLR_BLOCK_SIZES,
     NATIVE_R3X3_CASE_ID,
+    NIFTI_ARRAY_AXIS_CONVENTION_FIELD,
+    PRODUCT_ADJGRE_NIFTI_ARRAY_AXIS_CONVENTION,
     NATIVE_FOV_MM,
     NATIVE_MATRIX,
     SOURCE_MATRIX,
@@ -51,6 +68,7 @@ from gre_synthetic_wave import (  # noqa: E402
     build_wave_command,
     candidate_name,
     case_definitions,
+    case_extension_sweep_name,
     circular_phase_metrics,
     coarse_candidate_settings,
     completed_manifest_reusable,
@@ -86,6 +104,13 @@ from wave_retro_lr.retrospective import (  # noqa: E402
     synthesize_wave_from_no_wave_crop,
 )
 from wave_retro_lr.sampling import validate_pure_cartesian_image_lattice  # noqa: E402
+
+# Case-extension sweeps and the preparation directory that indexes their cases.
+CASE_EXTENSION_BY_SWEEP = {case_extension_sweep_name(name): name for name in CASE_EXTENSION_CASE_IDS}
+GRE_AFFINE_AXIS_FLIPS_BY_CONVENTION = {
+    LEGACY_NIFTI_ARRAY_AXIS_CONVENTION: GRE_AFFINE_AXIS_FLIPS,
+    PRODUCT_ADJGRE_NIFTI_ARRAY_AXIS_CONVENTION: GRE_PRODUCT_ADJGRE_AFFINE_AXIS_FLIPS,
+}
 
 
 def utc_now() -> str:
@@ -772,6 +797,51 @@ def _load_upstream_gre_module() -> Any:
     return module
 
 
+def _write_theoretical_psf(
+    psf_base: Path,
+    delta_ky: np.ndarray,
+    delta_kz: np.ndarray,
+    case: Any,
+    *,
+    yflip: int,
+    zflip: int,
+) -> dict[str, Any]:
+    """Evaluate one echo's theoretical Wave PSF on a case grid and store it.
+
+    Args:
+        psf_base: Destination BART basename.
+        delta_ky: Sequence-derived normalized ky offsets of the echo.
+        delta_kz: Sequence-derived normalized kz offsets of the echo.
+        case: ``GreCase`` whose LIN/PAR matrix sets the PSF grid.
+        yflip: Validated ky trajectory sign.
+        zflip: Validated kz trajectory sign.
+
+    Returns:
+        Hash-bound CFL record with the maximum deviation from unit magnitude.
+
+    Raises:
+        ValueError: If the PSF is not unit magnitude.
+    """
+
+    psf = theoretical_psf(
+        delta_ky,
+        delta_kz,
+        nlin=case.matrix_ro_lin_par[1],
+        npar=case.matrix_ro_lin_par[2],
+        yflip=yflip,
+        zflip=zflip,
+    )
+    psf_base.parent.mkdir(parents=True, exist_ok=True)
+    target = create_cfl(psf_base, (*psf.shape, 1, 1))
+    target[..., 0, 0] = psf
+    target.flush()
+    del target
+    magnitude_error = float(np.max(np.abs(np.abs(psf) - 1.0)))
+    if magnitude_error > 2e-5:
+        raise ValueError(f"PSF is not unit magnitude: {psf_base}")
+    return {**cfl_record(psf_base), "unit_magnitude_maximum_error": magnitude_error}
+
+
 def prepare_operator(config: Mapping[str, Any], validated: Mapping[str, Any], root: Path) -> dict[str, Any]:
     """Prepare echo-specific theoretical sequence-derived PSFs on both grids.
 
@@ -820,28 +890,17 @@ def prepare_operator(config: Mapping[str, Any], validated: Mapping[str, Any], ro
         echo_dir.mkdir(parents=True, exist_ok=True)
         trajectory_path = echo_dir / "trajectory.npz"
         np.savez(trajectory_path, delta_ky_index=delta_ky, delta_kz_index=delta_kz)
-        case_records = {}
-        for case_id, case in _operator_cases(validated).items():
-            psf = theoretical_psf(
+        case_records = {
+            case_id: _write_theoretical_psf(
+                echo_dir / case_id / "psf",
                 delta_ky,
                 delta_kz,
-                nlin=case.matrix_ro_lin_par[1],
-                npar=case.matrix_ro_lin_par[2],
+                case,
                 yflip=int(cfg["yflip"]),
                 zflip=int(cfg["zflip"]),
             )
-            psf_base = echo_dir / case_id / "psf"
-            target = create_cfl(psf_base, (*psf.shape, 1, 1))
-            target[..., 0, 0] = psf
-            target.flush()
-            del target
-            magnitude_error = float(np.max(np.abs(np.abs(psf) - 1.0)))
-            if magnitude_error > 2e-5:
-                raise ValueError(f"{echo_id}/{case_id} PSF is not unit magnitude.")
-            case_records[case_id] = {
-                **cfl_record(psf_base),
-                "unit_magnitude_maximum_error": magnitude_error,
-            }
+            for case_id, case in _operator_cases(validated).items()
+        }
         echoes.append(
             {
                 "echo": echo_index + 1,
@@ -1264,21 +1323,89 @@ def _sense_direct_reference(no_wave: np.ndarray, maps_base: Path, *, workers: in
     return reference
 
 
+def _configured_array_axis_convention(validated: Mapping[str, Any]) -> str:
+    """Return the NIfTI array-axis convention selected by the configuration.
+
+    Args:
+        validated: Resolved configuration metadata from ``load_config``.
+
+    Returns:
+        Configured convention name; the legacy convention when none is set.
+    """
+
+    return str(validated.get(NIFTI_ARRAY_AXIS_CONVENTION_FIELD, LEGACY_NIFTI_ARRAY_AXIS_CONVENTION))
+
+
+def _recorded_array_axis_convention(geometry: Mapping[str, Any]) -> str:
+    """Return the NIfTI array-axis convention recorded in one geometry record.
+
+    Args:
+        geometry: ``nifti_geometry``/``nifti_orientation`` record or the
+            references ``orientation_policy``.
+
+    Returns:
+        Recorded convention name. Records written before the convention was
+        introduced carry no ``array_axis_convention`` key and are legacy.
+    """
+
+    return str(geometry.get("array_axis_convention", LEGACY_NIFTI_ARRAY_AXIS_CONVENTION))
+
+
+def _require_array_axis_convention(
+    geometry: Mapping[str, Any], validated: Mapping[str, Any], *, context: str
+) -> None:
+    """Refuse to resume or consume outputs written under another convention.
+
+    Args:
+        geometry: Recorded geometry record of an existing artifact.
+        validated: Resolved configuration metadata.
+        context: Human-readable artifact description for the error message.
+
+    Returns:
+        None when the recorded and configured conventions agree.
+
+    Raises:
+        ValueError: If the recorded convention differs from the configured one.
+    """
+
+    recorded = _recorded_array_axis_convention(geometry)
+    configured = _configured_array_axis_convention(validated)
+    if recorded != configured:
+        raise ValueError(
+            f"{context} was written with the '{recorded}' GRE NIfTI array-axis convention, but the "
+            f"configuration selects '{configured}'. Existing outputs are never re-oriented; use a "
+            f"new run root (or restore {NIFTI_ARRAY_AXIS_CONVENTION_FIELD}) instead."
+        )
+
+
 def _gre_nifti_geometry(
-    config: Mapping[str, Any], shape: tuple[int, int, int]
+    config: Mapping[str, Any],
+    shape: tuple[int, int, int],
+    *,
+    convention: str = LEGACY_NIFTI_ARRAY_AXIS_CONVENTION,
 ) -> tuple[np.ndarray, np.ndarray, dict[str, Any]]:
     """Build GRE logical and canonical-RAS geometry without resampling.
 
     Args:
         config: Validated private workflow configuration.
         shape: Target logical image shape.
+        convention: NIfTI array-axis convention. The legacy default returns
+            exactly the historical record (no ``array_axis_convention`` key).
+            The product AdjGre convention records its name and requires a
+            DICOM orientation check of every exported reference.
 
     Returns:
         Logical affine, canonical-RAS affine, and orientation diagnostics.
+
+    Raises:
+        ValueError: If the convention is unknown or the affine is not RAS-able.
     """
 
     import nibabel as nib
 
+    if convention not in GRE_AFFINE_AXIS_FLIPS_BY_CONVENTION:
+        raise ValueError(f"Unknown GRE NIfTI array-axis convention: {convention!r}")
+    affine_axis_flips = GRE_AFFINE_AXIS_FLIPS_BY_CONVENTION[convention]
     upstream = _load_upstream_gre_module()
     from utils.nifti_export_twix import make_nifti_affine_from_twix
 
@@ -1287,7 +1414,7 @@ def _gre_nifti_geometry(
         scan_index=-1,
         npy_shape=shape,
         twix_array_axis_roles=GRE_LOGICAL_AXIS_ROLES,
-        twix_array_axis_flips=GRE_AFFINE_AXIS_FLIPS,
+        twix_array_axis_flips=affine_axis_flips,
         twix_coord_system="LPS",
         twix_inplane_rot_sign=-1.0,
         twix_use_fov_for_voxel_size=True,
@@ -1307,7 +1434,7 @@ def _gre_nifti_geometry(
         "sequence_family": "GRE",
         "compatibility_scope": "GRE-specific; MPRAGE orientation policy is unchanged",
         "logical_axis_roles": list(GRE_LOGICAL_AXIS_ROLES),
-        "affine_axis_flips": list(GRE_AFFINE_AXIS_FLIPS),
+        "affine_axis_flips": list(affine_axis_flips),
         "logical_shape": list(shape),
         "canonical_ras_shape": list(canonical_shape),
         "logical_affine": logical_affine.tolist(),
@@ -1324,6 +1451,18 @@ def _gre_nifti_geometry(
             "interpolation_during_orientation_transform": False,
         },
     }
+    if convention != LEGACY_NIFTI_ARRAY_AXIS_CONVENTION:
+        # The legacy record above (including its incorrect rejection claim) is
+        # kept verbatim for legacy runs because export signatures hash it.
+        geometry["array_axis_convention"] = convention
+        geometry["validation"] = {
+            "basis": "world-space NCC of every exported reference against the same-echo scanner DICOM",
+            "all_eight_axis_reversals_compared": True,
+            "minimum_ncc": GRE_DICOM_ORIENTATION_MIN_NCC,
+            "minimum_margin_over_other_reversals": GRE_DICOM_ORIENTATION_MIN_MARGIN,
+            "per_echo_record": "dicom_orientation_check",
+            "interpolation_during_orientation_transform": False,
+        }
     return logical_affine, canonical_affine, geometry
 
 
@@ -1347,6 +1486,95 @@ def _apply_orientation(array: np.ndarray, transform: Sequence[Sequence[float]]) 
     return np.ascontiguousarray(oriented)
 
 
+def _write_case_echo_reference(
+    echo_source: Mapping[str, Any],
+    case: Any,
+    maps_base: Path,
+    echo_dir: Path,
+    *,
+    echo_index: int,
+    geometry: Mapping[str, Any],
+    canonical_affine: np.ndarray,
+    workers: int,
+    dicom_reference: tuple[Path, np.ndarray, np.ndarray] | None = None,
+) -> dict[str, Any]:
+    """Write the complex direct-FFT reference(s) of one case and echo.
+
+    With an independent-noise split the primary reference is built from the
+    reference source b; the test source a (used for every reconstruction
+    input) also yields the shared-noise reference of the historical design.
+
+    Args:
+        echo_source: One echo record of the source manifest.
+        case: ``GreCase`` whose native-to-case crop is applied in k-space.
+        maps_base: Case-grid CSM BART basename.
+        echo_dir: New output directory for this case and echo.
+        echo_index: Zero-based echo index.
+        geometry: GRE NIfTI geometry record of the case grid.
+        canonical_affine: Canonical-RAS affine of the case grid.
+        workers: Maximum SciPy FFT worker count.
+        dicom_reference: Same-echo scanner DICOM path, volume, and affine for
+            the orientation check, or ``None`` (legacy convention).
+
+    Returns:
+        Reference record with hash-bound complex, magnitude, and phase files.
+
+    Raises:
+        ValueError: If a DICOM orientation check is requested and fails; it
+            runs before any file of this echo is written.
+    """
+
+    import nibabel as nib
+
+    split = echo_source.get("independent_reference")
+    reference_path = split["path"] if split is not None else echo_source["path"]
+    native = np.load(reference_path, mmap_mode="r", allow_pickle=False)
+    reference = _sense_direct_reference(crop_native_for_case(native, case), maps_base, workers=workers)
+    magnitude_ras = _apply_orientation(
+        np.abs(reference).astype(np.float32),
+        geometry["logical_to_canonical_ras_transform"],
+    )
+    phase_ras = _apply_orientation(
+        np.angle(reference).astype(np.float32),
+        geometry["logical_to_canonical_ras_transform"],
+    )
+    dicom_check = None
+    if dicom_reference is not None:
+        dicom_path, dicom_volume, dicom_affine = dicom_reference
+        dicom_check = {
+            "dicom": file_identity(dicom_path),
+            **_dicom_orientation_check(magnitude_ras, canonical_affine, dicom_volume, dicom_affine),
+        }
+    echo_dir.mkdir(parents=True, exist_ok=True)
+    complex_path = echo_dir / "direct_fft_complex.npy"
+    np.save(complex_path, reference, allow_pickle=False)
+    magnitude_path = echo_dir / "direct_fft_magnitude.nii.gz"
+    phase_path = echo_dir / "direct_fft_phase.nii.gz"
+    nib.save(nib.Nifti1Image(magnitude_ras, canonical_affine), magnitude_path)
+    nib.save(nib.Nifti1Image(phase_ras, canonical_affine), phase_path)
+    record = {
+        "echo": echo_index + 1,
+        "te_s": ECHO_TIMES_S[echo_index],
+        "complex": file_identity(complex_path),
+        "magnitude_nifti": file_identity(magnitude_path),
+        "phase_nifti": file_identity(phase_path),
+        "nifti_orientation": geometry,
+    }
+    if dicom_check is not None:
+        record["dicom_orientation_check"] = dicom_check
+    if split is not None:
+        test_source = np.load(echo_source["path"], mmap_mode="r", allow_pickle=False)
+        shared = _sense_direct_reference(crop_native_for_case(test_source, case), maps_base, workers=workers)
+        shared_path = echo_dir / "shared_noise_direct_fft_complex.npy"
+        np.save(shared_path, shared, allow_pickle=False)
+        record["reference_source"] = "independent_noise_reference_kspace"
+        record["shared_noise_reference"] = {
+            "complex": file_identity(shared_path),
+            "source": "test source; its noise is shared with every reconstruction input",
+        }
+    return record
+
+
 def prepare_references(config: Mapping[str, Any], validated: Mapping[str, Any], root: Path) -> dict[str, Any]:
     """Create complex native and LR direct-FFT references for both echoes.
 
@@ -1356,17 +1584,34 @@ def prepare_references(config: Mapping[str, Any], validated: Mapping[str, Any], 
         root: Confirmed experiment run root.
 
     Returns:
-        Completed per-case and per-echo reference manifest.
-    """
+        Completed per-case and per-echo reference manifest. Under the product
+        AdjGre convention every echo record carries ``dicom_orientation_check``.
 
-    import nibabel as nib
+    Raises:
+        ValueError: If an existing references manifest records another NIfTI
+            array-axis convention, or a product-convention reference fails the
+            scanner-DICOM orientation check (checked before its NIfTI is written).
+    """
 
     source = _require_complete(root, "source")
     csm = _require_complete(root, "csm")
     output = root / "preparation" / "references"
+    convention = _configured_array_axis_convention(validated)
+    if (output / "manifest.json").is_file():
+        existing = load_json(output / "manifest.json", "existing references manifest")
+        _require_array_axis_convention(
+            existing.get("orientation_policy", {}), validated, context=f"The references in {output}"
+        )
     reusable = _reuse_completed_operation(output / "manifest.json", validated)
     if reusable is not None and reusable.get("orientation_policy_version") == GRE_ORIENTATION_POLICY_VERSION:
         return reusable
+    # Product-convention references are verified against the same-echo
+    # scanner DICOM; the legacy convention is known to fail this check.
+    dicom_references = (
+        {}
+        if convention == LEGACY_NIFTI_ARRAY_AXIS_CONVENTION
+        else {index + 1: _echo_dicom_reference(root, index + 1) for index in range(len(ECHO_IDS))}
+    )
     workers = int(config["runtime"]["fft_workers"])
     records = {}
     active_cases = case_definitions(include_native_r3x3=True)
@@ -1374,55 +1619,35 @@ def prepare_references(config: Mapping[str, Any], validated: Mapping[str, Any], 
         case = active_cases[case_id]
         maps_record = csm["lin_low_resolution"] if case_id == "lin_low_resolution_r3x2" else csm["native"]
         maps_base = Path(maps_record["base"])
-        _, canonical_affine, geometry = _gre_nifti_geometry(config, case.matrix_ro_lin_par)
-        case_echoes = {}
-        for echo_index, echo_id in enumerate(ECHO_IDS):
-            echo_source = source["echoes"][echo_index]
-            # With an independent-noise split the primary reference is built
-            # from the reference source b; the test source a (used for every
-            # reconstruction input) also yields the legacy shared-noise reference.
-            split = echo_source.get("independent_reference")
-            reference_path = split["path"] if split is not None else echo_source["path"]
-            native = np.load(reference_path, mmap_mode="r", allow_pickle=False)
-            no_wave = crop_native_for_case(native, case)
-            reference = _sense_direct_reference(no_wave, maps_base, workers=workers)
-            echo_dir = output / case_id / echo_id
-            echo_dir.mkdir(parents=True, exist_ok=True)
-            complex_path = echo_dir / "direct_fft_complex.npy"
-            np.save(complex_path, reference, allow_pickle=False)
-            magnitude_path = echo_dir / "direct_fft_magnitude.nii.gz"
-            phase_path = echo_dir / "direct_fft_phase.nii.gz"
-            magnitude_ras = _apply_orientation(
-                np.abs(reference).astype(np.float32),
-                geometry["logical_to_canonical_ras_transform"],
+        _, canonical_affine, geometry = _gre_nifti_geometry(
+            config, case.matrix_ro_lin_par, convention=convention
+        )
+        case_echoes = {
+            echo_id: _write_case_echo_reference(
+                source["echoes"][echo_index],
+                case,
+                maps_base,
+                output / case_id / echo_id,
+                echo_index=echo_index,
+                geometry=geometry,
+                canonical_affine=canonical_affine,
+                workers=workers,
+                dicom_reference=dicom_references.get(echo_index + 1),
             )
-            phase_ras = _apply_orientation(
-                np.angle(reference).astype(np.float32),
-                geometry["logical_to_canonical_ras_transform"],
-            )
-            nib.save(nib.Nifti1Image(magnitude_ras, canonical_affine), magnitude_path)
-            nib.save(nib.Nifti1Image(phase_ras, canonical_affine), phase_path)
-            case_echoes[echo_id] = {
-                "echo": echo_index + 1,
-                "te_s": ECHO_TIMES_S[echo_index],
-                "complex": file_identity(complex_path),
-                "magnitude_nifti": file_identity(magnitude_path),
-                "phase_nifti": file_identity(phase_path),
-                "nifti_orientation": geometry,
-            }
-            if split is not None:
-                test_source = np.load(echo_source["path"], mmap_mode="r", allow_pickle=False)
-                shared = _sense_direct_reference(
-                    crop_native_for_case(test_source, case), maps_base, workers=workers
-                )
-                shared_path = echo_dir / "shared_noise_direct_fft_complex.npy"
-                np.save(shared_path, shared, allow_pickle=False)
-                case_echoes[echo_id]["reference_source"] = "independent_noise_reference_kspace"
-                case_echoes[echo_id]["shared_noise_reference"] = {
-                    "complex": file_identity(shared_path),
-                    "source": "test source; its noise is shared with every reconstruction input",
-                }
+            for echo_index, echo_id in enumerate(ECHO_IDS)
+        }
         records[case_id] = {"geometry": case.to_json(), "nifti_geometry": geometry, "echoes": case_echoes}
+    orientation_policy = {
+        "sequence_family": "GRE",
+        "logical_axis_roles": list(GRE_LOGICAL_AXIS_ROLES),
+        "affine_axis_flips": list(GRE_AFFINE_AXIS_FLIPS_BY_CONVENTION[convention]),
+        "stored_nifti_orientation": "RAS",
+        "voxel_reordering": "lossless permutation and reversal without interpolation",
+        "mprage_policy_modified": False,
+    }
+    if convention != LEGACY_NIFTI_ARRAY_AXIS_CONVENTION:
+        orientation_policy["array_axis_convention"] = convention
+        orientation_policy["dicom_orientation_verified"] = True
     manifest = {
         "format_version": 1,
         "status": "complete",
@@ -1430,14 +1655,7 @@ def prepare_references(config: Mapping[str, Any], validated: Mapping[str, Any], 
         "created_utc": utc_now(),
         "config_sha256": validated["config_sha256"],
         "orientation_policy_version": GRE_ORIENTATION_POLICY_VERSION,
-        "orientation_policy": {
-            "sequence_family": "GRE",
-            "logical_axis_roles": list(GRE_LOGICAL_AXIS_ROLES),
-            "affine_axis_flips": list(GRE_AFFINE_AXIS_FLIPS),
-            "stored_nifti_orientation": "RAS",
-            "voxel_reordering": "lossless permutation and reversal without interpolation",
-            "mprage_policy_modified": False,
-        },
+        "orientation_policy": orientation_policy,
         "combination": "complex SENSE combination with one shared echo-1-derived CSM",
         "cases": records,
     }
@@ -1759,6 +1977,83 @@ def _choose_synthstrip_orientation(
     }
 
 
+def _echo_dicom_reference(root: Path, echo: int) -> tuple[Path, np.ndarray, np.ndarray]:
+    """Load the first validated scanner DICOM reference of one echo.
+
+    Args:
+        root: Run root whose metadata stage recorded ``dicom_references``.
+        echo: One-based echo number.
+
+    Returns:
+        DICOM path, its magnitude volume, and its voxel-to-RAS affine.
+
+    Raises:
+        ValueError: If metadata validation is incomplete or lists no such echo.
+    """
+
+    metadata = load_json(root / "metadata" / "manifest.json", "metadata manifest")
+    if metadata.get("status") != "complete":
+        raise ValueError("The DICOM orientation check requires completed metadata validation.")
+    record = next((item for item in metadata.get("dicom_references", []) if item["echo"] == echo), None)
+    if record is None:
+        raise ValueError(f"Metadata lists no scanner DICOM reference for echo {echo}.")
+    path = Path(record["path"])
+    volume, affine = _enhanced_dicom_volume(path)
+    return path, volume, affine
+
+
+def _dicom_orientation_check(
+    reference: np.ndarray, reference_affine: np.ndarray, volume: np.ndarray, volume_affine: np.ndarray
+) -> dict[str, Any]:
+    """Verify a canonical-RAS reference against the scanner DICOM in world space.
+
+    Every combination of reversing the three stored array axes (the stored
+    image itself, three single-axis, three two-axis reversals, and the point
+    inversion) is correlated with the DICOM at the reference voxel positions.
+    The stored image must be the best match by a fixed margin.
+
+    Args:
+        reference: Canonical-RAS reference magnitude as it will be exported.
+        reference_affine: Its affine.
+        volume: Scanner DICOM magnitude of the same acquisition and echo.
+        volume_affine: Its voxel-to-RAS affine.
+
+    Returns:
+        JSON-native record with the NCC of every reversal, keyed ``none``,
+        ``x``, ``y``, ``z``, ``xy``, ``xz``, ``yz``, ``xyz``, the closest
+        alternative, the thresholds, and ``passed`` (always true on return).
+
+    Raises:
+        ValueError: If the stored orientation is not the convincing best match.
+    """
+
+    ncc = {}
+    for flips in itertools.product((False, True), repeat=3):
+        label = "".join(axis for axis, flipped in zip("xyz", flips) if flipped) or "none"
+        view = reference[tuple(slice(None, None, -1) if flipped else slice(None) for flipped in flips)]
+        ncc[label] = _world_ncc(view, reference_affine, volume, volume_affine)
+    alternative = max((label for label in ncc if label != "none"), key=ncc.__getitem__)
+    record = {
+        "method": "world-space NCC of all eight canonical-axis reversals against the scanner DICOM",
+        "ncc_by_canonical_axis_reversal": ncc,
+        "dicom_ncc_as_stored": ncc["none"],
+        "closest_alternative_reversal": alternative,
+        "closest_alternative_ncc": ncc[alternative],
+        "minimum_ncc": GRE_DICOM_ORIENTATION_MIN_NCC,
+        "minimum_margin": GRE_DICOM_ORIENTATION_MIN_MARGIN,
+    }
+    if (
+        ncc["none"] < GRE_DICOM_ORIENTATION_MIN_NCC
+        or ncc["none"] - ncc[alternative] < GRE_DICOM_ORIENTATION_MIN_MARGIN
+    ):
+        rounded = {label: round(value, 3) for label, value in ncc.items()}
+        raise ValueError(
+            "GRE NIfTI orientation does not match the scanner DICOM (world NCC by reversed "
+            f"canonical axes: {rounded}); refusing to export a mis-oriented reference."
+        )
+    return {**record, "passed": True}
+
+
 def prepare_synthstrip_brain_mask_candidate(
     config: Mapping[str, Any], validated: Mapping[str, Any], root: Path
 ) -> dict[str, Any]:
@@ -1766,7 +2061,11 @@ def prepare_synthstrip_brain_mask_candidate(
 
     The candidate is computed by FreeSurfer ``mri_synthstrip`` on the canonical
     RAS magnitude NIfTI of the native echo-1 reference. The mask is used only
-    for metrics; ``approve-brain-mask`` freezes it after visual review.
+    for metrics; ``approve-brain-mask`` freezes it after visual review. Under
+    the legacy GRE NIfTI convention the reference may be point-inverted, so
+    SynthStrip then runs on a reversed copy and the mask is reversed back.
+    Under the DICOM-verified product AdjGre convention the reference must
+    already match the DICOM as stored.
 
     Args:
         config: Validated private workflow configuration (format version 4).
@@ -1779,7 +2078,10 @@ def prepare_synthstrip_brain_mask_candidate(
 
     Raises:
         RuntimeError: If ``mri_synthstrip`` fails or writes no mask.
-        ValueError: If the mask is empty, full, or not on the reference grid.
+        ValueError: If the mask is empty, full, or not on the reference grid;
+            if the references use another NIfTI array-axis convention than
+            configured; or if a product-convention reference would need the
+            point-inversion workaround.
     """
 
     import nibabel as nib
@@ -1789,6 +2091,7 @@ def prepare_synthstrip_brain_mask_candidate(
     settings = validated["brain_mask_settings"]
     references = _require_complete(root, "references")
     orientation = references["cases"]["native_r3x1"]["nifti_geometry"]
+    _require_array_axis_convention(orientation, validated, context="The SynthStrip input reference")
     input_path = Path(references["cases"]["native_r3x1"]["echoes"]["echo-01"]["magnitude_nifti"]["path"])
     output = root / "preparation" / "brain_mask"
     reusable = _reuse_completed_operation(
@@ -1804,16 +2107,22 @@ def prepare_synthstrip_brain_mask_candidate(
     mask_path = candidate_dir / "brain_mask_synthstrip_ras.nii.gz"
     reference_image = nib.load(str(input_path))
     reference_values = np.asarray(reference_image.dataobj, dtype=np.float32)
-    metadata = load_json(root / "metadata" / "manifest.json", "metadata manifest")
-    if metadata.get("status") != "complete":
-        raise ValueError("SynthStrip orientation check requires completed metadata validation.")
-    dicom_record = next(record for record in metadata["dicom_references"] if record["echo"] == 1)
-    dicom_volume, dicom_affine = _enhanced_dicom_volume(Path(dicom_record["path"]))
+    dicom_path, dicom_volume, dicom_affine = _echo_dicom_reference(root, 1)
     orientation_check = {
-        "dicom": file_identity(Path(dicom_record["path"])),
+        "dicom": file_identity(dicom_path),
         **_choose_synthstrip_orientation(reference_values, reference_image.affine, dicom_volume, dicom_affine),
     }
     del dicom_volume
+    if (
+        orientation_check["reverse_all_axes"]
+        and _recorded_array_axis_convention(orientation) != LEGACY_NIFTI_ARRAY_AXIS_CONVENTION
+    ):
+        raise ValueError(
+            "The DICOM-verified GRE reference appears point-inverted at the SynthStrip stage "
+            f"(DICOM NCC {orientation_check['dicom_ncc_as_is']:.3f} as stored, "
+            f"{orientation_check['dicom_ncc_all_axes_reversed']:.3f} reversed); the legacy "
+            "reversal workaround is reserved for the legacy convention."
+        )
     synthstrip_input = input_path
     if orientation_check["reverse_all_axes"]:
         synthstrip_input = candidate_dir / "synthstrip_input_point_inverted_ras.nii.gz"
@@ -1915,6 +2224,10 @@ def approve_brain_mask(
 
     Returns:
         Completed approved-mask manifest.
+
+    Raises:
+        ValueError: If the decision, candidate, or recorded geometry (including
+            its NIfTI array-axis convention) does not match the review contract.
     """
 
     import nibabel as nib
@@ -1934,6 +2247,7 @@ def approve_brain_mask(
     if sha256_file(source) != selected["candidate_mask"]["sha256"]:
         raise ValueError("Brain mask candidate changed after QC generation.")
     orientation = manifest["orientation"]
+    _require_array_axis_convention(orientation, validated, context="The brain-mask candidate")
     source_image = nib.load(str(source))
     source_values = (np.asarray(source_image.dataobj) > 0.5).astype(np.uint8)
     if tuple(nib.aff2axcodes(source_image.affine)) != ("R", "A", "S"):
@@ -2416,6 +2730,136 @@ def prepare_reused_r3x3_case(
     return manifest
 
 
+def _synthesize_case_echo_wave_kspace(
+    source_path: Path,
+    case: Any,
+    psf_base: Path,
+    pure_mask: np.ndarray,
+    echo_dir: Path,
+    *,
+    virtual_coils: int,
+    workers: int,
+) -> tuple[Path, dict[str, Any]]:
+    """Synthesize one case/echo pure-mask Wave k-space from the no-Wave test source.
+
+    The native no-Wave source is cropped to the case grid in k-space, Wave
+    encoded with the case PSF by ``synthesize_wave_from_no_wave_crop`` from
+    ``tools/wave_retro_lr_recon/wave_retro_lr/retrospective.py``, and masked
+    to the pure Cartesian lattice with exact zeros elsewhere.
+
+    Args:
+        source_path: Native RO/LIN/PAR/COIL complex64 test-source NPY.
+        case: ``GreCase`` with the native-to-case crop.
+        psf_base: Echo- and case-grid theoretical PSF basename.
+        pure_mask: Boolean LIN/PAR sampling lattice of the case.
+        echo_dir: New output directory; receives ``sampling_mask.npy`` and
+            ``wave_kspace.{hdr,cfl}``.
+        virtual_coils: Compressed coil count.
+        workers: Maximum SciPy FFT worker count.
+
+    Returns:
+        Sampling-mask path and hash-bound Wave k-space record with its L2 norm
+        and exact acquired-equality / outside-zero counts.
+
+    Raises:
+        ValueError: If the sampling-mask equality checks fail.
+    """
+
+    native = np.load(source_path, mmap_mode="r", allow_pickle=False)
+    no_wave = crop_native_for_case(native, case)
+    psf = np.asarray(open_cfl(psf_base))[..., 0, 0]
+    echo_dir.mkdir(parents=True, exist_ok=True)
+    mask_path = echo_dir / "sampling_mask.npy"
+    np.save(mask_path, pure_mask, allow_pickle=False)
+    wave_base = echo_dir / "wave_kspace"
+    target = create_cfl(
+        wave_base,
+        (EXTENDED_READOUT, case.matrix_ro_lin_par[1], case.matrix_ro_lin_par[2], virtual_coils, 1),
+    )
+    norm_squared = 0.0
+    acquired_mismatch = 0
+    outside_nonzero = 0
+    for coil in range(virtual_coils):
+        full = synthesize_wave_from_no_wave_crop(
+            no_wave[..., coil],
+            psf,
+            readout_oversampled=EXTENDED_READOUT,
+            target_mask=None,
+            fft_workers=workers,
+        )
+        masked, checks = apply_sampling_mask(full, pure_mask)
+        if not all(checks.values()):
+            raise ValueError(f"Sampling checks failed for {echo_dir}.")
+        target[..., coil, 0] = masked
+        acquired_mismatch += int(np.count_nonzero(masked[:, pure_mask] != full[:, pure_mask]))
+        outside_nonzero += int(np.count_nonzero(masked[:, ~pure_mask]))
+        norm_squared += float(np.vdot(masked, masked).real)
+    target.flush()
+    del target
+    wave_record = cfl_record(wave_base)
+    wave_record.update(
+        {
+            "l2_norm": math.sqrt(norm_squared),
+            "acquired_mismatch_count": acquired_mismatch,
+            "unacquired_nonzero_count": outside_nonzero,
+        }
+    )
+    return mask_path, wave_record
+
+
+def _case_echo_manifest(
+    case: Any,
+    echo_index: int,
+    *,
+    sampling_mask: Mapping[str, Any],
+    bart_inputs: Mapping[str, Any],
+    reference_record: Mapping[str, Any],
+    brain_mask_record: Mapping[str, Any] | None,
+    provenance: Mapping[str, Any],
+    source: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Assemble one prepared case/echo manifest in the schema all sweep stages read.
+
+    Args:
+        case: ``GreCase`` of the prepared inputs.
+        echo_index: Zero-based echo index.
+        sampling_mask: Mask metadata with its path and file hash.
+        bart_inputs: ``maps``, ``psf``, and ``wave_kspace`` records.
+        reference_record: Direct-FFT reference record of this case and echo.
+        brain_mask_record: Metrics brain mask on the case grid.
+        provenance: Upstream manifest and implementation bindings.
+        source: Source-stage manifest; its noise protocol is copied.
+
+    Returns:
+        Completed case/echo manifest (format version 1).
+    """
+
+    manifest = {
+        "format_version": 1,
+        "status": "complete",
+        "case_id": case.case_id,
+        "echo_id": ECHO_IDS[echo_index],
+        "echo": echo_index + 1,
+        "te_s": ECHO_TIMES_S[echo_index],
+        "geometry": case.to_json(),
+        "sampling_mask": dict(sampling_mask),
+        "bart_inputs": dict(bart_inputs),
+        "direct_fft_reference": reference_record,
+        "brain_mask": brain_mask_record,
+        "provenance": provenance,
+        "calibration_samples_merged_into_wave_kspace": False,
+        "measured_wave_samples_used": False,
+    }
+    if "shared_noise_reference" in reference_record:
+        manifest["shared_noise_reference"] = reference_record["shared_noise_reference"]
+    if source.get("noise_protocol") is not None:
+        manifest["noise_protocol"] = {
+            key: source["noise_protocol"][key]
+            for key in ("protocol", "noise_profile", "test_noise_profile_factor", "reference_noise_profile_factor")
+        }
+    return manifest
+
+
 def prepare_cases(config: Mapping[str, Any], validated: Mapping[str, Any], root: Path) -> dict[str, Any]:
     """Generate case-matched pure-mask synthetic-Wave data and bind inputs.
 
@@ -2426,6 +2870,10 @@ def prepare_cases(config: Mapping[str, Any], validated: Mapping[str, Any], root:
 
     Returns:
         Completed manifest indexing all six prepared case/echo inputs.
+
+    Raises:
+        ValueError: If the references record another NIfTI array-axis
+            convention than configured, or a required stage is incomplete.
     """
 
     source = _require_complete(root, "source")
@@ -2433,6 +2881,12 @@ def prepare_cases(config: Mapping[str, Any], validated: Mapping[str, Any], root:
     operator_validation = _require_complete(root, "operator_validation")
     csm = _require_complete(root, "csm")
     references = _require_complete(root, "references")
+    for case_id in validated["case_ids"]:
+        _require_array_axis_convention(
+            references["cases"].get(case_id, {}).get("nifti_geometry", {}),
+            validated,
+            context=f"The {case_id} references",
+        )
     brain = _require_complete(root, "brain_mask")
     metadata_path = root / "metadata" / "manifest.json"
     metadata = load_json(metadata_path, "metadata manifest")
@@ -2482,83 +2936,32 @@ def prepare_cases(config: Mapping[str, Any], validated: Mapping[str, Any], root:
         validate_pure_cartesian_image_lattice(pure_mask, mask_metadata)
         case_echoes = {}
         for echo_index, echo_id in enumerate(ECHO_IDS):
-            native = np.load(source["echoes"][echo_index]["path"], mmap_mode="r", allow_pickle=False)
-            no_wave = crop_native_for_case(native, case)
             psf_record = operator["echoes"][echo_index]["cases"][case_id]
-            psf_base = Path(psf_record["base"])
-            psf = np.asarray(open_cfl(psf_base))[..., 0, 0]
             echo_dir = output / case_id / echo_id
-            echo_dir.mkdir(parents=True, exist_ok=True)
-            mask_path = echo_dir / "sampling_mask.npy"
-            np.save(mask_path, pure_mask, allow_pickle=False)
-            wave_base = echo_dir / "wave_kspace"
-            target = create_cfl(
-                wave_base,
-                (
-                    EXTENDED_READOUT,
-                    case.matrix_ro_lin_par[1],
-                    case.matrix_ro_lin_par[2],
-                    virtual_coils,
-                    1,
-                ),
-            )
-            norm_squared = 0.0
-            acquired_mismatch = 0
-            outside_nonzero = 0
-            for coil in range(virtual_coils):
-                full = synthesize_wave_from_no_wave_crop(
-                    no_wave[..., coil],
-                    psf,
-                    readout_oversampled=EXTENDED_READOUT,
-                    target_mask=None,
-                    fft_workers=int(config["runtime"]["fft_workers"]),
-                )
-                masked, checks = apply_sampling_mask(full, pure_mask)
-                if not all(checks.values()):
-                    raise ValueError(f"{case_id}/{echo_id} sampling checks failed.")
-                target[..., coil, 0] = masked
-                acquired_mismatch += int(np.count_nonzero(masked[:, pure_mask] != full[:, pure_mask]))
-                outside_nonzero += int(np.count_nonzero(masked[:, ~pure_mask]))
-                norm_squared += float(np.vdot(masked, masked).real)
-            target.flush()
-            del target
-            wave_record = cfl_record(wave_base)
-            wave_record.update(
-                {
-                    "l2_norm": math.sqrt(norm_squared),
-                    "acquired_mismatch_count": acquired_mismatch,
-                    "unacquired_nonzero_count": outside_nonzero,
-                }
+            mask_path, wave_record = _synthesize_case_echo_wave_kspace(
+                Path(source["echoes"][echo_index]["path"]),
+                case,
+                Path(psf_record["base"]),
+                pure_mask,
+                echo_dir,
+                virtual_coils=virtual_coils,
+                workers=int(config["runtime"]["fft_workers"]),
             )
             maps_record = csm["lin_low_resolution"] if case_id == "lin_low_resolution_r3x2" else csm["native"]
-            manifest = {
-                "format_version": 1,
-                "status": "complete",
-                "case_id": case_id,
-                "echo_id": echo_id,
-                "echo": echo_index + 1,
-                "te_s": ECHO_TIMES_S[echo_index],
-                "geometry": case.to_json(),
-                "sampling_mask": {**mask_metadata, "path": str(mask_path), "file_sha256": sha256_file(mask_path)},
-                "bart_inputs": {"maps": maps_record, "psf": psf_record, "wave_kspace": wave_record},
-                "direct_fft_reference": references["cases"][case_id]["echoes"][echo_id],
-                "brain_mask": (
+            manifest = _case_echo_manifest(
+                case,
+                echo_index,
+                sampling_mask={**mask_metadata, "path": str(mask_path), "file_sha256": sha256_file(mask_path)},
+                bart_inputs={"maps": maps_record, "psf": psf_record, "wave_kspace": wave_record},
+                reference_record=references["cases"][case_id]["echoes"][echo_id],
+                brain_mask_record=(
                     brain["approved_mask"]
                     if case_id != "lin_low_resolution_r3x2"
                     else lr_mask_record
                 ),
-                "provenance": provenance,
-                "calibration_samples_merged_into_wave_kspace": False,
-                "measured_wave_samples_used": False,
-            }
-            reference_record = references["cases"][case_id]["echoes"][echo_id]
-            if "shared_noise_reference" in reference_record:
-                manifest["shared_noise_reference"] = reference_record["shared_noise_reference"]
-            if source.get("noise_protocol") is not None:
-                manifest["noise_protocol"] = {
-                    key: source["noise_protocol"][key]
-                    for key in ("protocol", "noise_profile", "test_noise_profile_factor", "reference_noise_profile_factor")
-                }
+                provenance=provenance,
+                source=source,
+            )
             case_manifest = echo_dir / "manifest.json"
             write_json_atomic(case_manifest, manifest)
             case_echoes[echo_id] = {"path": str(case_manifest), "sha256": sha256_file(case_manifest)}
@@ -2573,6 +2976,722 @@ def prepare_cases(config: Mapping[str, Any], validated: Mapping[str, Any], root:
         "cases": case_records,
     }
     write_json_atomic(output / "manifest.json", manifest)
+    return manifest
+
+
+# Case extensions of a finished noise-controlled run. The extension consumes
+# the run's completed stages read-only (verified by manifest and payload
+# hashes) and writes only below the paths of ``case_extension_output_paths``.
+CASE_EXTENSION_FORMAT_VERSION = 1
+# Base stage manifests and the provenance key under which the base
+# prepare-cases stage recorded each one's SHA-256.
+BASE_STAGE_PROVENANCE_KEYS = {
+    "metadata": "metadata_manifest",
+    "source": "source_manifest",
+    "theoretical_operator": "operator_manifest",
+    "operator_validation": "operator_validation_manifest",
+    "csm": "csm_manifest",
+    "references": "reference_manifest",
+    "brain_mask": "brain_mask_manifest",
+}
+# Operations an extension configuration may run. Every base-run stage is
+# refused, so an extension configuration can never rewrite the finished run.
+CASE_EXTENSION_OPERATIONS = (
+    "validate-config",
+    "prepare-case-extension",
+    "reconstruct",
+    "export-nifti",
+    "evaluate",
+    "plot",
+    "evaluate-shared-lambda",
+    "plot-shared-lambda",
+)
+
+
+def _require_case_extension(validated: Mapping[str, Any], sweep_name: str | None = None) -> dict[str, Any]:
+    """Return the configured case extension, optionally checking its sweep name.
+
+    Args:
+        validated: Resolved configuration metadata.
+        sweep_name: Sweep the caller is about to use, or ``None``.
+
+    Returns:
+        Validated ``case_extension`` record.
+
+    Raises:
+        ValueError: If the configuration has no case extension or the sweep
+            name is not the extension's own sweep.
+    """
+
+    extension = validated.get(CASE_EXTENSION_FIELD)
+    if extension is None:
+        raise ValueError(f"This operation requires a configuration with a {CASE_EXTENSION_FIELD} block.")
+    if sweep_name is not None and sweep_name != extension["sweep_name"]:
+        raise ValueError(f"The configured case extension uses sweep {extension['sweep_name']!r}, not {sweep_name!r}.")
+    return extension
+
+
+def require_operation_scope(validated: Mapping[str, Any], operation: str, sweep_name: str | None) -> None:
+    """Keep base-run operations and case-extension operations apart.
+
+    Args:
+        validated: Resolved configuration metadata.
+        operation: Requested CLI operation.
+        sweep_name: Requested ``--sweep`` value, or ``None``.
+
+    Returns:
+        None when the operation may run under this configuration.
+
+    Raises:
+        ValueError: If a base configuration requests an extension sweep or
+            stage, or an extension configuration requests a base-run stage,
+            omits ``--sweep``, or names another sweep than its own.
+    """
+
+    extension = validated.get(CASE_EXTENSION_FIELD)
+    if extension is None:
+        if operation == "prepare-case-extension" or sweep_name in CASE_EXTENSION_BY_SWEEP:
+            raise ValueError(f"Case-extension operations require a configuration with a {CASE_EXTENSION_FIELD} block.")
+        return
+    if operation not in CASE_EXTENSION_OPERATIONS:
+        raise ValueError(
+            f"{operation} is a base-run operation; an extension configuration may only run "
+            f"{list(CASE_EXTENSION_OPERATIONS)} so that the finished run is never rewritten."
+        )
+    if operation not in ("validate-config", "prepare-case-extension"):
+        if sweep_name is None:
+            raise ValueError(
+                f"{operation} under an extension configuration requires --sweep {extension['sweep_name']}."
+            )
+        _require_case_extension(validated, sweep_name)
+
+
+def case_extension_output_paths(root: Path, name: str) -> dict[str, Path]:
+    """Return every path a case extension may create below a run root.
+
+    The extension's preparation, reconstruction, evaluation, and figure
+    directories are siblings of the run's own directories, never inside them.
+    Log files are written to ``logs/`` with the extension name as prefix.
+
+    Args:
+        root: Run root of the finished base run.
+        name: Case-extension name.
+
+    Returns:
+        Mapping from a stable label to the path the extension owns.
+    """
+
+    sweep = case_extension_sweep_name(name)
+    paths = {
+        "preparation": root / "preparation" / name,
+        "run_manifest": root / f"run_manifest_{name}.json",
+        "reconstructions": root / "reconstructions" / sweep,
+    }
+    for kind in REFERENCE_KINDS:
+        evaluation_name = _evaluation_name(sweep, kind)
+        for directory in (evaluation_name, f"{evaluation_name}_shared_lambda"):
+            paths[f"evaluation/{directory}"] = root / "evaluation" / directory
+            paths[f"figures/{directory}"] = root / "figures" / directory
+    return paths
+
+
+def _require_extension_config_matches_base(config: Mapping[str, Any], base_document: Mapping[str, Any]) -> None:
+    """Require the extension configuration to be the base configuration plus its block.
+
+    Equality covers the solver, lambda grid, noise protocol, NIfTI
+    convention, CSM, and geometry, so the new cases run with exactly the
+    settings of the finished run.
+
+    Args:
+        config: Extension configuration document.
+        base_document: The finished run's configuration document.
+
+    Returns:
+        None when both agree outside ``case_extension``.
+
+    Raises:
+        ValueError: Naming every differing top-level field.
+    """
+
+    stripped = {key: value for key, value in config.items() if key != CASE_EXTENSION_FIELD}
+    if stripped != dict(base_document):
+        differing = sorted(
+            key for key in set(stripped) | set(base_document) if stripped.get(key) != base_document.get(key)
+        )
+        raise ValueError(
+            f"The extension configuration must equal the base run's configuration except for "
+            f"{CASE_EXTENSION_FIELD}; differing fields: {differing}."
+        )
+
+
+def _base_stage_manifest_path(root: Path, operation: str) -> Path:
+    """Return the manifest path of one base-run stage.
+
+    Args:
+        root: Run root.
+        operation: Stage name from ``BASE_STAGE_PROVENANCE_KEYS``.
+
+    Returns:
+        ``metadata/manifest.json`` or ``preparation/<operation>/manifest.json``.
+    """
+
+    return root / "metadata" / "manifest.json" if operation == "metadata" else stage_manifest_path(root, operation)
+
+
+def _git_committed_sha256(path: Path) -> dict[str, str] | None:
+    """Return the git HEAD commit and the SHA-256 of a file as committed there.
+
+    Args:
+        path: File inside this repository.
+
+    Returns:
+        ``{"commit", "sha256"}``, or ``None`` when the file is not tracked at HEAD.
+    """
+
+    import hashlib
+
+    try:
+        relative = path.resolve().relative_to(REPOSITORY_ROOT.resolve())
+        head = subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=REPOSITORY_ROOT, check=True, capture_output=True, text=True
+        ).stdout.strip()
+        blob = subprocess.run(
+            ["git", "show", f"HEAD:{relative.as_posix()}"], cwd=REPOSITORY_ROOT, check=True, capture_output=True
+        ).stdout
+    except (ValueError, OSError, subprocess.CalledProcessError):
+        return None
+    return {"commit": head, "sha256": hashlib.sha256(blob).hexdigest()}
+
+
+def _historical_implementation(recorded: Mapping[str, Any]) -> dict[str, Any]:
+    """Describe the code that produced reused base artifacts.
+
+    The records keep each recorded SHA-256 but no ``path`` key, so
+    ``_verify_embedded_hashes`` never compares them with today's files: they
+    document which code made the reused inputs instead of gating on it. The
+    reused inputs themselves are gated by their data hashes.
+
+    Args:
+        recorded: ``provenance.implementation`` of the base cases manifest.
+
+    Returns:
+        Per-file name, recorded SHA-256, and whether it equals the file at git
+        HEAD and in the working tree today.
+    """
+
+    result = {}
+    for label, record in recorded.items():
+        path = Path(str(record["path"]))
+        committed = _git_committed_sha256(path)
+        result[label] = {
+            "file": path.name,
+            "recorded_sha256": record["sha256"],
+            "git_head": None if committed is None else committed["commit"],
+            "equals_file_at_git_head": None if committed is None else committed["sha256"] == record["sha256"],
+            "equals_working_tree_file": path.is_file() and sha256_file(path) == record["sha256"],
+        }
+    return result
+
+
+def _case_extension_implementation() -> dict[str, Any]:
+    """Bind the code that writes case-extension artifacts.
+
+    Returns:
+        Path-bound file identities. A later preparation call verifies them
+        strictly, so completed extension inputs are never reused under changed code.
+    """
+
+    return {
+        "scientific_contract": file_identity(SCRIPT_ROOT / "gre_synthetic_wave.py"),
+        "workflow": file_identity(Path(__file__).resolve()),
+        "wave_synthesis": file_identity(RETRO_TOOL_ROOT / "wave_retro_lr" / "retrospective.py"),
+        "centered_fft": file_identity(RETRO_TOOL_ROOT / "wave_retro_lr" / "core.py"),
+    }
+
+
+def _load_case_extension_base(
+    config: Mapping[str, Any], validated: Mapping[str, Any], root: Path
+) -> dict[str, Any]:
+    """Verify the finished base run that a case extension builds on.
+
+    Checks manifests only (payloads are verified separately): the bound base
+    configuration, the completed base stages made with it, every stage
+    manifest unchanged since the base prepare-cases stage recorded its hash,
+    the approved brain mask, the NIfTI convention, and the source geometry.
+
+    Args:
+        config: Extension configuration document.
+        validated: Resolved extension configuration metadata.
+        root: Confirmed run root of the base run.
+
+    Returns:
+        Base stage documents, the base cases manifest and native_r3x1 case
+        manifests, and path/SHA-256 bindings of every base manifest.
+
+    Raises:
+        ValueError: If any binding, status, configuration hash, approval, or
+            convention differs from the finished base run.
+    """
+
+    extension = _require_case_extension(validated)
+    binding = extension["base_config"]
+    base_config_path = Path(binding["path"]).expanduser().resolve()
+    if not base_config_path.is_file() or sha256_file(base_config_path) != binding["sha256"]:
+        raise ValueError(f"The bound base configuration changed or disappeared: {base_config_path}")
+    _require_extension_config_matches_base(config, load_json(base_config_path, "base configuration"))
+    cases_path = stage_manifest_path(root, "cases")
+    cases = _require_complete(root, "cases")
+    if cases.get("config_sha256") != binding["sha256"]:
+        raise ValueError("The run's prepared cases were made with another configuration than the bound base one.")
+    provenance = cases.get("provenance", {})
+    bindings: dict[str, Any] = {
+        "config": dict(binding),
+        "cases": {"path": str(cases_path), "sha256": sha256_file(cases_path)},
+    }
+    stages = {}
+    for operation, key in BASE_STAGE_PROVENANCE_KEYS.items():
+        path = _base_stage_manifest_path(root, operation)
+        recorded = provenance.get(key, {})
+        if Path(str(recorded.get("path", ""))).resolve() != path.resolve():
+            raise ValueError(f"The base cases manifest binds another {operation} manifest: {recorded.get('path')}")
+        if not path.is_file() or sha256_file(path) != recorded.get("sha256"):
+            raise ValueError(f"The base {operation} manifest changed after the base cases were prepared: {path}")
+        document = load_json(path, f"base {operation} manifest")
+        if document.get("status") != "complete" or document.get("config_sha256") != binding["sha256"]:
+            raise ValueError(f"The base {operation} stage is incomplete or used another configuration.")
+        stages[operation] = document
+        bindings[operation] = {"path": str(path), "sha256": recorded["sha256"]}
+    run_manifest_path = root / "run_manifest.json"
+    recorded = provenance.get("run_manifest", {})
+    if not run_manifest_path.is_file() or sha256_file(run_manifest_path) != recorded.get("sha256"):
+        raise ValueError("The base run manifest changed after the base cases were prepared.")
+    bindings["run_manifest"] = {"path": str(run_manifest_path), "sha256": recorded["sha256"]}
+    if stages["brain_mask"].get("approved") is not True:
+        raise ValueError("The base run's brain mask is not approved.")
+    references = stages["references"]
+    _require_array_axis_convention(
+        references.get("orientation_policy", {}), validated, context="The base run's references"
+    )
+    for case_id, record in references.get("cases", {}).items():
+        _require_array_axis_convention(
+            record.get("nifti_geometry", {}), validated, context=f"The base {case_id} references"
+        )
+    source = stages["source"]
+    virtual_coils = int(validated["virtual_coils"])
+    if source.get("noise_protocol") is None or len(source.get("echoes", [])) != len(ECHO_IDS):
+        raise ValueError("The base run has no prewhitened noise-controlled two-echo source.")
+    for echo in source["echoes"]:
+        if echo.get("shape") != [*NATIVE_MATRIX, virtual_coils]:
+            raise ValueError(f"The base source {echo.get('echo_id')} has shape {echo.get('shape')}.")
+    native_index = cases.get("cases", {}).get("native_r3x1")
+    if not isinstance(native_index, Mapping) or set(native_index) != set(ECHO_IDS):
+        raise ValueError("The base cases manifest must bind both native_r3x1 echoes.")
+    native_cases = {}
+    for echo_id in ECHO_IDS:
+        path = Path(native_index[echo_id]["path"])
+        if not path.is_file() or sha256_file(path) != native_index[echo_id]["sha256"]:
+            raise ValueError(f"The base native_r3x1 case manifest changed: {path}")
+        native_cases[echo_id] = load_json(path, f"base native_r3x1/{echo_id} manifest")
+    bindings["native_r3x1_case_manifests"] = {echo_id: dict(native_index[echo_id]) for echo_id in ECHO_IDS}
+    return {"stages": stages, "cases": cases, "native_cases": native_cases, "bindings": bindings}
+
+
+def _case_extension_consumed_artifacts(base: Mapping[str, Any]) -> dict[str, Any]:
+    """Collect the hash-bound base payloads a case extension reads.
+
+    Args:
+        base: Result of ``_load_case_extension_base``.
+
+    Returns:
+        Records with ``path``/``sha256`` or ``base``/``payload_sha256`` pairs,
+        in the form ``_verify_embedded_hashes`` checks.
+    """
+
+    stages = base["stages"]
+    source, operator, csm = stages["source"], stages["theoretical_operator"], stages["csm"]
+    references, brain = stages["references"], stages["brain_mask"]
+    return {
+        "noise_controlled_source": [
+            {
+                "echo_id": echo["echo_id"],
+                "test_source": {"path": echo["path"], "sha256": echo["sha256"]},
+                "reference_source": (
+                    None
+                    if echo.get("independent_reference") is None
+                    else {
+                        "path": echo["independent_reference"]["path"],
+                        "sha256": echo["independent_reference"]["sha256"],
+                    }
+                ),
+                "noise_seed": echo.get("noise_seed"),
+            }
+            for echo in source["echoes"]
+        ],
+        "noise_profile": source["noise_protocol"]["noise_profile"],
+        "csm": {"native": csm["native"], "lin_low_resolution": csm["lin_low_resolution"]},
+        "trajectories": {echo["echo_id"]: echo["trajectory"] for echo in operator["echoes"]},
+        "native_psf": {echo["echo_id"]: echo["cases"]["native_r3x1"] for echo in operator["echoes"]},
+        "native_references": references["cases"]["native_r3x1"]["echoes"],
+        "approved_brain_mask": brain["approved_mask"],
+        "native_r3x1_wave_kspace": {
+            echo_id: case["bart_inputs"]["wave_kspace"] for echo_id, case in base["native_cases"].items()
+        },
+    }
+
+
+def _acquired_samples_match(
+    candidate_base: Path, reference_base: Path, mask: np.ndarray, reference_mask: np.ndarray
+) -> dict[str, Any]:
+    """Prove that a sub-lattice case carries the reference case's samples bitwise.
+
+    Args:
+        candidate_base: New pure-mask Wave k-space basename.
+        reference_base: Completed Wave k-space basename of a superset lattice.
+        mask: New LIN/PAR sampling lattice.
+        reference_mask: Lattice of the completed case.
+
+    Returns:
+        Compared and mismatching sample counts (the latter always zero).
+
+    Raises:
+        ValueError: If the lattice is not a subset, shapes differ, or any
+            acquired sample differs.
+    """
+
+    if np.any(mask & ~reference_mask):
+        raise ValueError("The new sampling lattice is not a subset of the completed case's lattice.")
+    candidate, reference = open_cfl(candidate_base), open_cfl(reference_base)
+    if candidate.shape != reference.shape:
+        raise ValueError(f"Wave k-space shapes differ: {candidate.shape} vs {reference.shape}.")
+    compared = mismatching = 0
+    for coil in range(candidate.shape[3]):
+        new = np.asarray(candidate[:, mask, coil, 0])
+        old = np.asarray(reference[:, mask, coil, 0])
+        compared += int(new.size)
+        mismatching += int(np.count_nonzero(new != old))
+    if mismatching:
+        raise ValueError(f"{mismatching} acquired samples differ from the completed case.")
+    return {
+        "reference_wave_kspace": str(reference_base),
+        "compared_samples": compared,
+        "mismatching_samples": 0,
+        "equality": "bitwise",
+    }
+
+
+def prepare_case_extension(config: Mapping[str, Any], validated: Mapping[str, Any], root: Path) -> dict[str, Any]:
+    """Prepare the R3x2 cases of a finished noise-controlled run without touching it.
+
+    The new cases use the run's own prepared test source a and reference b
+    (hash-verified, never redrawn), its shared CSMs (native and the LIN-
+    resampled LR maps of the base CSM stage), theoretical trajectories,
+    native references, and approved native mask. Only the sampling lattice
+    and, for ``lin_low_resolution_r3x2``, the LIN crop with its PSF,
+    references, and nearest-neighbour mask differ, exactly as in formats 1-3.
+
+    Provenance: reused base artifacts are gated by their manifest and payload
+    hashes; the code that made them is recorded as history only
+    (``base_implementation``), while the code writing the extension is bound
+    strictly (``implementation``) and checked again whenever a completed
+    extension is reused.
+
+    Args:
+        config: Extension configuration (base configuration plus block).
+        validated: Resolved extension configuration metadata.
+        root: Confirmed run root of the finished base run.
+
+    Returns:
+        Completed extension manifest indexing both new cases and echoes.
+
+    Raises:
+        ValueError: If the base run, its payloads, or its convention differ
+            from the bound contract, or an existing extension has another one.
+        FileExistsError: If a fresh extension would adopt existing paths.
+
+    Side Effects:
+        Writes only below ``case_extension_output_paths``.
+    """
+
+    extension = _require_case_extension(validated)
+    name = extension["name"]
+    base = _load_case_extension_base(config, validated, root)
+    paths = case_extension_output_paths(root, name)
+    output = paths["preparation"]
+    manifest_path = output / "manifest.json"
+    definitions = case_definitions(include_native_r3x3=True)
+    convention = _configured_array_axis_convention(validated)
+    signature_payload = {
+        "case_extension_format_version": CASE_EXTENSION_FORMAT_VERSION,
+        "name": name,
+        "case_ids": extension["case_ids"],
+        "case_geometry": {case_id: definitions[case_id].to_json() for case_id in extension["case_ids"]},
+        "sampling_masks": {case_id: build_case_mask(definitions[case_id])[1] for case_id in extension["case_ids"]},
+        "base_run": base["bindings"],
+        "nifti_array_axis_convention": convention,
+    }
+    signature = json_sha256(signature_payload)
+    if manifest_path.is_file():
+        existing = load_json(manifest_path, "case-extension manifest")
+        if existing.get("preparation_signature_sha256") != signature:
+            raise ValueError(f"{manifest_path} was prepared under another base run or case contract.")
+        if existing.get("status") == "complete":
+            _verify_embedded_hashes(existing)
+            return existing
+        # An interrupted preparation of the same contract is redone in place;
+        # only the extension's own preparation files are rewritten.
+        occupied = [
+            str(path)
+            for key, path in paths.items()
+            if key not in ("preparation", "run_manifest") and path.exists()
+        ]
+    else:
+        occupied = [str(path) for path in paths.values() if path.exists()]
+    if occupied:
+        raise FileExistsError(f"Refusing to adopt existing paths for a case extension: {occupied}")
+    bart = shutil.which(str(config["runtime"]["bart"]))
+    if bart is None:
+        raise FileNotFoundError(f"BART executable not found: {config['runtime']['bart']}")
+    write_json_atomic(
+        manifest_path,
+        {
+            "format_version": CASE_EXTENSION_FORMAT_VERSION,
+            "status": "running",
+            "operation": name,
+            "preparation_signature_sha256": signature,
+            "started_utc": utc_now(),
+        },
+    )
+    consumed = _case_extension_consumed_artifacts(base)
+    _verify_embedded_hashes(consumed)
+    stages = base["stages"]
+    source, operator, csm = stages["source"], stages["theoretical_operator"], stages["csm"]
+    references, brain = stages["references"], stages["brain_mask"]
+    workers = int(config["runtime"]["fft_workers"])
+    virtual_coils = int(validated["virtual_coils"])
+    yflip = int(operator["sequence_config"]["yflip"])
+    zflip = int(operator["sequence_config"]["zflip"])
+    lr_case = definitions["lin_low_resolution_r3x2"]
+    lr_dir = output / lr_case.case_id
+
+    # LR operator: the same theoretical PSF evaluated on the 148-line grid from
+    # the base run's stored trajectories. The native PSF recomputed from those
+    # trajectories must first reproduce the base operator bitwise.
+    lr_psf = {}
+    for echo_index, echo_id in enumerate(ECHO_IDS):
+        with np.load(operator["echoes"][echo_index]["trajectory"]["path"], allow_pickle=False) as trajectory:
+            delta_ky = np.asarray(trajectory["delta_ky_index"])
+            delta_kz = np.asarray(trajectory["delta_kz_index"])
+        recomputed = theoretical_psf(
+            delta_ky, delta_kz, nlin=NATIVE_MATRIX[1], npar=NATIVE_MATRIX[2], yflip=yflip, zflip=zflip
+        )
+        stored = np.asarray(open_cfl(operator["echoes"][echo_index]["cases"]["native_r3x1"]["base"]))[..., 0, 0]
+        if not np.array_equal(recomputed, stored):
+            raise ValueError(f"The stored {echo_id} trajectory does not reproduce the base native PSF.")
+        del recomputed, stored
+        lr_psf[echo_id] = {
+            **_write_theoretical_psf(
+                lr_dir / "theoretical_operator" / echo_id / "psf", delta_ky, delta_kz, lr_case, yflip=yflip, zflip=zflip
+            ),
+            "derivation": "theoretical_psf of the base trajectory on the LIN-low-resolution grid",
+            "base_trajectory": operator["echoes"][echo_index]["trajectory"],
+            "native_psf_reproduced_bitwise_from_base_trajectory": True,
+        }
+
+    # LR references: direct FFT of the LIN-cropped b (and a) on the LR grid,
+    # SENSE-combined with the base run's LR maps.
+    _, lr_affine, lr_geometry = _gre_nifti_geometry(config, lr_case.matrix_ro_lin_par, convention=convention)
+    dicom_references = (
+        {}
+        if convention == LEGACY_NIFTI_ARRAY_AXIS_CONVENTION
+        else {index + 1: _echo_dicom_reference(root, index + 1) for index in range(len(ECHO_IDS))}
+    )
+    lr_references = {
+        echo_id: _write_case_echo_reference(
+            source["echoes"][echo_index],
+            lr_case,
+            Path(csm["lin_low_resolution"]["base"]),
+            lr_dir / "references" / echo_id,
+            echo_index=echo_index,
+            geometry=lr_geometry,
+            canonical_affine=lr_affine,
+            workers=workers,
+            dicom_reference=dicom_references.get(echo_index + 1),
+        )
+        for echo_index, echo_id in enumerate(ECHO_IDS)
+    }
+
+    # LR metrics mask: the formats 1-3 nearest-neighbour mapping of the
+    # approved native mask. It is a deterministic function of the approved
+    # mask, so the historical contract asks for no separate approval.
+    mask_dir = lr_dir / "brain_mask"
+    mask_dir.mkdir(parents=True, exist_ok=True)
+    lr_mask = _map_mask_to_lr(Path(brain["approved_mask"]["path"]), mask_dir / "brain_mask_lin_low_resolution.nii.gz")
+
+    inputs = {
+        "native_r3x2": {
+            "maps": csm["native"],
+            "psf": {echo_id: consumed["native_psf"][echo_id] for echo_id in ECHO_IDS},
+            "references": references["cases"]["native_r3x1"]["echoes"],
+            "brain_mask": brain["approved_mask"],
+        },
+        lr_case.case_id: {
+            "maps": csm["lin_low_resolution"],
+            "psf": lr_psf,
+            "references": lr_references,
+            "brain_mask": lr_mask,
+        },
+    }
+    implementation = _case_extension_implementation()
+    base_implementation = _historical_implementation(base["cases"]["provenance"]["implementation"])
+    provenance = {
+        "case_extension": name,
+        "extension_config": {"path": validated["config_path"], "sha256": validated["config_sha256"]},
+        "base_run": base["bindings"],
+        "bart": _bart_identity(bart),
+        "implementation": implementation,
+        "base_implementation": base_implementation,
+    }
+    case_records: dict[str, Any] = {}
+    subset_checks: dict[str, Any] = {}
+    for case_id in extension["case_ids"]:
+        case = definitions[case_id]
+        pure_mask, mask_metadata = build_case_mask(case)
+        validate_pure_cartesian_image_lattice(pure_mask, mask_metadata)
+        case_echoes = {}
+        for echo_index, echo_id in enumerate(ECHO_IDS):
+            echo_dir = output / case_id / echo_id
+            psf_record = inputs[case_id]["psf"][echo_id]
+            mask_path, wave_record = _synthesize_case_echo_wave_kspace(
+                Path(source["echoes"][echo_index]["path"]),
+                case,
+                Path(psf_record["base"]),
+                pure_mask,
+                echo_dir,
+                virtual_coils=virtual_coils,
+                workers=workers,
+            )
+            if case.matrix_ro_lin_par == NATIVE_MATRIX:
+                # Same grid as native_r3x1: the new lattice must carry exactly
+                # the completed R3x1 samples, i.e. the same noise realization.
+                native_case = base["native_cases"][echo_id]
+                subset_checks[f"{case_id}/{echo_id}"] = _acquired_samples_match(
+                    Path(wave_record["base"]),
+                    Path(native_case["bart_inputs"]["wave_kspace"]["base"]),
+                    pure_mask,
+                    np.load(native_case["sampling_mask"]["path"], allow_pickle=False),
+                )
+            manifest = _case_echo_manifest(
+                case,
+                echo_index,
+                sampling_mask={**mask_metadata, "path": str(mask_path), "file_sha256": sha256_file(mask_path)},
+                bart_inputs={"maps": inputs[case_id]["maps"], "psf": psf_record, "wave_kspace": wave_record},
+                reference_record=inputs[case_id]["references"][echo_id],
+                brain_mask_record=inputs[case_id]["brain_mask"],
+                provenance=provenance,
+                source=source,
+            )
+            case_manifest = echo_dir / "manifest.json"
+            write_json_atomic(case_manifest, manifest)
+            case_echoes[echo_id] = {"path": str(case_manifest), "sha256": sha256_file(case_manifest)}
+        case_records[case_id] = case_echoes
+
+    run_manifest_path = paths["run_manifest"]
+    if not run_manifest_path.exists():
+        repository_status = subprocess.run(
+            ["git", "status", "--porcelain", "--", str(TOOL_ROOT)],
+            cwd=REPOSITORY_ROOT,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.splitlines()
+        write_json_atomic(
+            run_manifest_path,
+            {
+                "format_version": 1,
+                "status": "initialized",
+                "workflow": config["workflow"],
+                "run_name": validated["run_name"],
+                "run_root": str(root),
+                "case_extension": name,
+                "case_ids": extension["case_ids"],
+                "created_utc": utc_now(),
+                "purpose": (
+                    "Extend the finished noise-controlled run with native_r3x2 and lin_low_resolution_r3x2 "
+                    "using its own noise split, operator, CSM, references, and approved mask."
+                ),
+                "config": {
+                    "path": validated["config_path"],
+                    "sha256": validated["config_sha256"],
+                    "snapshot": config,
+                },
+                "base_run_manifest": base["bindings"]["run_manifest"],
+                "base_cases_manifest": base["bindings"]["cases"],
+                "repository": {
+                    "head": subprocess.run(
+                        ["git", "rev-parse", "HEAD"], cwd=REPOSITORY_ROOT, check=True, capture_output=True, text=True
+                    ).stdout.strip(),
+                    "tool_working_tree_changes": repository_status,
+                },
+                "preparation_manifest": str(manifest_path),
+                "owned_paths": {key: str(path) for key, path in paths.items()},
+                "existing_run_files_modified": False,
+            },
+        )
+    manifest = {
+        "format_version": CASE_EXTENSION_FORMAT_VERSION,
+        "status": "complete",
+        "operation": name,
+        "case_extension": name,
+        "created_utc": utc_now(),
+        "config_sha256": validated["config_sha256"],
+        "preparation_signature_sha256": signature,
+        "preparation_signature": signature_payload,
+        "base_run": base["bindings"],
+        "consumed_base_artifacts": consumed,
+        "base_implementation": base_implementation,
+        "implementation": implementation,
+        "noise_realization": {
+            "redrawn": False,
+            "source_manifest": base["bindings"]["source"],
+            "split": source["noise_protocol"]["protocol"]["independent_reference"],
+            "echo_noise_seeds": [echo.get("noise_seed") for echo in source["echoes"]],
+            "sources": "the base run's hash-verified a = y + alpha z and b = y - z / alpha, unchanged",
+            "native_r3x2_acquired_samples_equal_native_r3x1": subset_checks,
+        },
+        "derived_inputs": {
+            "native_r3x2": "base native_r3x1 CSM, PSF, references, and approved mask (identical native grid)",
+            lr_case.case_id: {
+                "csm": {
+                    **csm["lin_low_resolution"],
+                    "derivation": "base csm stage: native ecalib maps resampled to the LIN-cropped grid; no new ecalib",
+                },
+                "theoretical_psf": lr_psf,
+                "references": "direct FFT of the LIN-cropped test/reference sources on the LR grid with the LR maps",
+                "nifti_geometry": lr_geometry,
+                "brain_mask": {
+                    **lr_mask,
+                    "derivation": "_map_mask_to_lr: affine-aware nearest-neighbour mapping of the approved native mask",
+                    "source_approved_mask": brain["approved_mask"],
+                    "source_approval": brain.get("approval"),
+                    "separate_user_approval_required": False,
+                    "reason": "deterministic function of the approved native mask, as in formats 1-3",
+                },
+            },
+        },
+        "solver": {
+            "backend": "gpu",
+            "command": "build_wave_command: bart wave -g -w -f -r <lambda> -i 100 -t 1e-6 (FISTA-r0: -r 0)",
+            "iterations": config["sweep"]["iterations"],
+            "tolerance": config["sweep"]["tolerance"],
+            "base_wavelet_lambdas": list(validated["wavelet_lambdas"]),
+            "identical_to_base_run": "enforced: extension configuration equals the base configuration",
+        },
+        "case_ids": extension["case_ids"],
+        "cases": case_records,
+        "owned_paths": {key: str(path) for key, path in paths.items()},
+        "run_manifest": file_identity(run_manifest_path),
+    }
+    write_json_atomic(manifest_path, manifest)
     return manifest
 
 
@@ -2825,17 +3944,20 @@ def _bart_identity(bart: str) -> dict[str, Any]:
     }
 
 
-def _validated_case_manifests(root: Path) -> dict[tuple[str, str], dict[str, Any]]:
+def _validated_case_manifests(root: Path, sweep_name: str = "coarse") -> dict[tuple[str, str], dict[str, Any]]:
     """Load all manifest-indexed, hash-bound prepared case/echo manifests.
 
     Args:
         root: Confirmed experiment run root.
+        sweep_name: Sweep whose cases are requested. A case-extension sweep
+            reads ``preparation/<extension>/manifest.json``; every other sweep
+            reads the run's ``preparation/cases/manifest.json``.
 
     Returns:
         Mapping from case/echo keys to paths and validated manifests.
     """
 
-    preparation = _require_complete(root, "cases")
+    preparation = _require_complete(root, CASE_EXTENSION_BY_SWEEP.get(sweep_name, "cases"))
     indexed_cases = preparation.get("cases")
     allowed = case_definitions(include_native_r3x3=True)
     if not isinstance(indexed_cases, Mapping) or not indexed_cases or not set(indexed_cases) <= set(allowed):
@@ -2915,6 +4037,59 @@ def _parse_bart_log(path: Path) -> dict[str, Any]:
     return diagnostics
 
 
+def _free_gpu_memory_mib() -> int:
+    """Return the free memory of the least-loaded visible GPU from ``nvidia-smi``.
+
+    Returns:
+        Largest per-GPU free memory in MiB.
+
+    Raises:
+        RuntimeError: If ``nvidia-smi`` is unavailable or reports nothing.
+    """
+
+    process = subprocess.run(
+        ["nvidia-smi", "--query-gpu=memory.free", "--format=csv,noheader,nounits"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    values = [int(line) for line in process.stdout.split() if line.strip().isdigit()]
+    if process.returncode != 0 or not values:
+        raise RuntimeError("nvidia-smi did not report GPU memory; cannot check GPU headroom.")
+    return max(values)
+
+
+def _wait_for_gpu_headroom(
+    minimum_free_mib: int, *, poll_seconds: float = 30.0, timeout_seconds: float = 4 * 3600
+) -> dict[str, Any] | None:
+    """Wait until a shared GPU has room for one more BART job.
+
+    Args:
+        minimum_free_mib: Required free GPU memory in MiB; zero disables the check.
+        poll_seconds: Delay between ``nvidia-smi`` queries.
+        timeout_seconds: Longest total wait before giving up.
+
+    Returns:
+        ``None`` when disabled, otherwise the free memory seen at launch and the wait time.
+
+    Raises:
+        TimeoutError: If the headroom does not appear within the timeout.
+    """
+
+    if minimum_free_mib <= 0:
+        return None
+    started = time.perf_counter()
+    while True:
+        free = _free_gpu_memory_mib()
+        if free >= minimum_free_mib:
+            return {"free_mib_at_launch": free, "required_free_mib": minimum_free_mib,
+                    "waited_seconds": time.perf_counter() - started}
+        if time.perf_counter() - started > timeout_seconds:
+            raise TimeoutError(f"GPU free memory stayed below {minimum_free_mib} MiB for {timeout_seconds:.0f} s.")
+        print(f"Waiting for GPU headroom: {free} MiB free, {minimum_free_mib} MiB required.", flush=True)
+        time.sleep(poll_seconds)
+
+
 def run_sweep(
     config: Mapping[str, Any],
     validated: Mapping[str, Any],
@@ -2923,33 +4098,39 @@ def run_sweep(
     sweep: str,
     resume: bool,
     validate_only: bool,
+    min_free_gpu_mib: int = 0,
 ) -> dict[str, Any]:
-    """Validate or execute a coarse/fine GPU BART Wave sweep.
+    """Validate or execute a coarse/fine/case-extension GPU BART Wave sweep.
 
     Args:
         config: Validated private workflow configuration.
         validated: Resolved configuration metadata.
         root: Confirmed experiment run root.
-        sweep: Coarse or fine sweep identifier.
+        sweep: ``coarse``, ``fine``, or the configured case-extension sweep.
         resume: Reuse only exact hash- and command-matched completed jobs.
         validate_only: Validate job inputs/counts without launching BART.
+        min_free_gpu_mib: Free GPU memory required before each BART launch on
+            a shared GPU; zero (default) launches without checking.
 
     Returns:
         Validation summary or completed sweep manifest.
     """
 
-    if sweep not in {"coarse", "fine"}:
-        raise ValueError("Sweep must be coarse or fine.")
-    cases = _validated_case_manifests(root)
+    if sweep not in {"coarse", "fine", *CASE_EXTENSION_BY_SWEEP}:
+        raise ValueError("Sweep must be coarse, fine, or a case-extension sweep.")
+    cases = _validated_case_manifests(root, sweep)
     bart = shutil.which(str(config["runtime"]["bart"]))
     if bart is None:
         raise FileNotFoundError(f"BART executable not found: {config['runtime']['bart']}")
     identity = _bart_identity(bart)
-    settings_by_group = (
-        {key: [dict(value) for value in validated["candidate_settings"]] for key in cases}
-        if sweep == "coarse"
-        else _fine_settings(root)
-    )
+    if sweep in CASE_EXTENSION_BY_SWEEP:
+        # The extension's grid is the run's grid plus optional additive values.
+        extension_settings = _require_case_extension(validated, sweep)["candidate_settings"]
+        settings_by_group = {key: [dict(value) for value in extension_settings] for key in cases}
+    elif sweep == "coarse":
+        settings_by_group = {key: [dict(value) for value in validated["candidate_settings"]] for key in cases}
+    else:
+        settings_by_group = _fine_settings(root)
     expected_jobs = sum(len(values) for values in settings_by_group.values())
     if validate_only:
         return {"status": "validated_only", "sweep": sweep, "job_count": expected_jobs}
@@ -3006,7 +4187,10 @@ def run_sweep(
                 "started_utc": utc_now(),
             }
             write_json_atomic(manifest_path, pending)
+            gpu_headroom = _wait_for_gpu_headroom(min_free_gpu_mib)
             run = _run_logged(command, output / "bart.log")
+            if gpu_headroom is not None:
+                run["gpu_headroom_check"] = gpu_headroom
             if setting["method"] == "llr":
                 recombination = recombine_split_complex_cfl(partial_base, final_base)
             else:
@@ -3349,6 +4533,39 @@ def _save_nifti_atomic(image: Any, path: Path) -> None:
             temporary.unlink()
 
 
+def _require_exportable_case_geometry(
+    cases: Mapping[tuple[str, str], Mapping[str, Any]], validated: Mapping[str, Any]
+) -> None:
+    """Check that every prepared case may export NIfTIs with its recorded geometry.
+
+    Every candidate inherits its case reference geometry. The references stage
+    verified product-convention geometry against the scanner DICOM, so the
+    export re-checks that record instead of recomputing the correlation.
+
+    Args:
+        cases: Validated case/echo manifests from ``_validated_case_manifests``.
+        validated: Resolved configuration metadata.
+
+    Returns:
+        None when every case may be exported.
+
+    Raises:
+        ValueError: If a case records another NIfTI array-axis convention than
+            configured, or a product-convention reference lacks its passing
+            scanner-DICOM orientation check.
+    """
+
+    for (case_id, echo_id), entry in cases.items():
+        reference = entry["manifest"]["direct_fft_reference"]
+        orientation = reference["nifti_orientation"]
+        _require_array_axis_convention(orientation, validated, context=f"The {case_id}/{echo_id} prepared case")
+        if (
+            _recorded_array_axis_convention(orientation) != LEGACY_NIFTI_ARRAY_AXIS_CONVENTION
+            and reference.get("dicom_orientation_check", {}).get("passed") is not True
+        ):
+            raise ValueError(f"The {case_id}/{echo_id} reference has no passing scanner-DICOM orientation check.")
+
+
 def export_sweep_nifti(
     validated: Mapping[str, Any], root: Path, *, sweep_name: str
 ) -> dict[str, Any]:
@@ -3361,13 +4578,19 @@ def export_sweep_nifti(
 
     Returns:
         Completed export manifest with candidate-level image identities.
+
+    Raises:
+        ValueError: If a prepared case records another NIfTI array-axis
+            convention than configured, or a product-convention reference
+            lacks its passing scanner-DICOM orientation check.
     """
 
     import nibabel as nib
 
     sweep_path, sweep = _load_sweep(root, sweep_name)
     sweep_identity = file_identity(sweep_path)
-    cases = _validated_case_manifests(root)
+    cases = _validated_case_manifests(root, sweep_name)
+    _require_exportable_case_geometry(cases, validated)
     candidates = _candidate_documents(sweep)
     export_manifest_path = root / "reconstructions" / sweep_name / "nifti_export_manifest.json"
     if export_manifest_path.is_file():
@@ -3832,9 +5055,17 @@ def _expected_reference_noise_energy(
 ) -> float | None:
     """Return the expected noise energy of an independent reference in the brain.
 
-    With prewhitened, orthonormally compressed coils the reference coil images
-    carry ``factor * P(x)`` noise per voxel and coil, so the SENSE direct-FFT
-    combination has variance ``factor * P(x) / sum_c |S_c|^2``.
+    The reference noise is white across prewhitened, orthonormally compressed
+    coils and white in hybrid ``(x, ky, kz)`` space with variance
+    ``factor * P(x)`` per sample. A case grid keeps a subset of the native
+    ``ky``/``kz`` samples and the full readout; the centered orthonormal
+    inverse FFT over the kept samples maps white noise of per-sample variance
+    ``v`` to per-voxel variance ``v`` whatever their number. Each coil image
+    of a LIN-cropped (LIN-low-resolution) grid therefore still has variance
+    ``factor * P(x)`` per voxel, and the SENSE direct-FFT combination has
+    variance ``factor * P(x) / sum_c |S_c|^2`` with the case's own maps (which
+    need not be RSS-normalized). The reference is fully sampled on its grid,
+    so the reconstruction's acceleration (R3x1, R3x2, R3x3) does not enter.
 
     Args:
         case: Prepared case/echo manifest.
@@ -3844,12 +5075,18 @@ def _expected_reference_noise_energy(
     Returns:
         Expected energy, or ``None`` when the reference noise is not
         independent of the reconstruction input.
+
+    Raises:
+        ValueError: If the case crops the readout, where ``P(x)`` is defined.
     """
 
     protocol = case.get("noise_protocol")
     if reference_kind != "primary" or not protocol or protocol.get("reference_noise_profile_factor") is None:
         return None
     profile = np.load(protocol["noise_profile"]["path"], allow_pickle=False)
+    crop = case.get("geometry", {}).get("crop_bounds_from_native")
+    if crop is not None and list(crop[0]) != [0, profile.shape[0]]:
+        raise ValueError("The readout noise profile requires the full native readout on the case grid.")
     maps = open_cfl(case["bart_inputs"]["maps"]["base"])
     energy = np.zeros(brain.shape, dtype=np.float64)
     for coil in range(int(maps.shape[3])):
@@ -3923,7 +5160,7 @@ def evaluate_sweep(
 
     sweep_path, sweep = _load_sweep(root, sweep_name)
     candidates = _candidate_documents(sweep)
-    cases = _validated_case_manifests(root)
+    cases = _validated_case_manifests(root, sweep_name)
     output = root / "evaluation" / _evaluation_name(sweep_name, reference_kind)
     output.mkdir(parents=True, exist_ok=True)
     metric_records = []
@@ -4079,7 +5316,7 @@ def plot_sweep(root: Path, *, sweep_name: str, reference_kind: str = "primary") 
     if sweep_name == "fine":
         _, coarse = _load_sweep(root, "coarse")
         coarse_candidates = _candidate_documents(coarse)
-    cases = _validated_case_manifests(root)
+    cases = _validated_case_manifests(root, sweep_name)
     output = root / "figures" / evaluation_name
     curves_dir = output / "metric_curves"
     images_dir = output / "fixed_window"
@@ -4505,7 +5742,7 @@ def evaluate_shared_lambda(
     convention_audit = _audit_evaluation_bart_convention(evaluation, sweep)
     sweep_metrics = load_json(Path(evaluation["metrics"]["path"]), f"{sweep_name} metrics")
     candidates = _candidate_documents(sweep)
-    cases = _validated_case_manifests(root)
+    cases = _validated_case_manifests(root, sweep_name)
     per_echo_index = {
         (record["case_id"], record["echo_id"], record["candidate_name"]): record
         for record in sweep_metrics["per_echo"]
@@ -4793,6 +6030,7 @@ def build_parser() -> argparse.ArgumentParser:
             "approve-brain-mask",
             "prepare-cases",
             "prepare-reused-r3x3",
+            "prepare-case-extension",
             "reconstruct",
             "export-nifti",
             "evaluate",
@@ -4805,8 +6043,18 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument("--confirm-run-root", type=Path)
-    parser.add_argument("--sweep", choices=("coarse", "fine"))
+    parser.add_argument(
+        "--sweep",
+        choices=("coarse", "fine", *CASE_EXTENSION_BY_SWEEP),
+        help="Sweep to run; a case-extension sweep requires a configuration with case_extension.",
+    )
     parser.add_argument("--resume", action="store_true")
+    parser.add_argument(
+        "--min-free-gpu-mib",
+        type=int,
+        default=0,
+        help="reconstruct: wait before each BART launch until this much GPU memory is free (0 disables).",
+    )
     parser.add_argument("--validate-only", action="store_true")
     parser.add_argument("--review", type=Path)
     parser.add_argument("--reviewer")
@@ -4837,6 +6085,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     args = build_parser().parse_args(argv)
     config, validated = load_config(args.config)
+    require_operation_scope(validated, args.operation, args.sweep)
     if args.operation == "validate-config":
         print(json.dumps(validated, indent=2, sort_keys=True))
         return 0
@@ -4854,6 +6103,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "prepare-references": prepare_references,
         "prepare-cases": prepare_cases,
         "prepare-reused-r3x3": prepare_reused_r3x3_case,
+        "prepare-case-extension": prepare_case_extension,
     }
     if args.operation == "prepare-brain-mask" and validated.get("format_version") == 4:
         result = prepare_synthstrip_brain_mask_candidate(config, validated, root)
@@ -4889,6 +6139,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             sweep=args.sweep,
             resume=args.resume,
             validate_only=args.validate_only,
+            min_free_gpu_mib=args.min_free_gpu_mib,
         )
     elif args.operation == "export-nifti":
         if args.sweep is None:

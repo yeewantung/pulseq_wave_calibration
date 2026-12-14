@@ -22,6 +22,8 @@ imply parameter transferability.
 | Standard-PCA MPRAGE, Ncc=24, no noise prewhitening | native R3x1 | Wavelet | `3e-2` | User-reviewed reassessment on the 2026-08-21 dataset; current measured MPRAGE VCC24 normal default |
 | Standard-PCA two-echo GRE, Ncc=24, noise-prewhitened; noise-controlled recorrupted split, alpha 0.6 | native R3x1, one shared value across echoes | Wavelet | `1.5e-2` | Recorded 2026-12-14 at the user's request from the grid optimum of pooled complex brain NRMSE with reference noise removed (refined `0.0151`; magnitude metric `0.0142`); current measured GRE VCC24 normal default, branch `wavelet_selected_prewhitened_vcc24` |
 | Standard-PCA two-echo GRE, Ncc=24, noise-prewhitened; noise-controlled recorrupted split, alpha 0.6 | native R3x3, one shared value across echoes | Wavelet | `1.75e-2` | Recorded 2026-12-14 at the user's request from the same metric's grid optimum (refined `0.0173`; magnitude metric `0.0162`); measured retrospective Wavelet keeps the shared `1.5e-2`, which costs +0.25% pooled NRMSE here, and the retrospective default remains FISTA-r0 |
+| Standard-PCA two-echo GRE, Ncc=24, noise-prewhitened; noise-controlled recorrupted split, alpha 0.6 | native R3x2, one shared value across echoes | Wavelet | `1.5e-2` | Measured 2026-12-14 in the user-requested R3x2 case extension (same noise split, operator, maps, references, and mask as R3x1/R3x3); grid optimum of the same metric (refined `0.0151`; magnitude metric `0.0142`), equal to the native-R3x1 value; the retrospective default remains FISTA-r0, which costs +11.2%/+7.9% (echo 1/2) over the per-echo optimum |
+| Standard-PCA two-echo GRE, Ncc=24, noise-prewhitened; noise-controlled recorrupted split, alpha 0.6 | LIN-low-resolution R3x2 (148 of 250 LIN lines), one shared value across echoes | Wavelet | `1e-2` | Measured 2026-12-14 in the same case extension; grid optimum of the same metric (refined `0.0110`; magnitude metric `0.0099`); the shared `1.5e-2` costs +0.66% pooled NRMSE; the retrospective default remains FISTA-r0, which costs +7.9%/+5.5% (echo 1/2) |
 | Standard-PCA two-echo GRE, Ncc=24, no noise prewhitening (legacy unwhitened contract) | native R3x1, one shared value across echoes | Wavelet | `1.5e-2` | User-reviewed reassessment on the 2026-08-21 dataset with a shared-noise reference; measured GRE VCC24 normal value for unwhitened trees (`--no-noise-prewhitening`, branch `wavelet_selected_vcc24`) |
 | Corrected pure-image-lattice MPRAGE | native R3x1 | Wavelet | `3.5e-2` | Explicit five-case selection |
 | Corrected pure-image-lattice MPRAGE | native R3x2 | Wavelet | `3.5e-2` | Explicit five-case selection |
@@ -57,6 +59,19 @@ imply parameter transferability.
   `57c87d00b782b3eae7ea735389f61aa934ca784e4eae8cd91ca6335ffa5beab7`
   and comparison-manifest SHA-256
   `0f0ab3fc8d015bcef7f3d15bbadc45772887472e4c5b7ec4d040099e26071198`.
+  The R3x2 case extension (native R3x2 and LIN-low-resolution R3x2) has
+  evaluation-manifest SHA-256
+  `ceb73bb2a9d026043e45155a9bdad2639b8f0b6b9f15587767a36b39df3d88e9`
+  and metric-CSV SHA-256
+  `52aff3d1c15516304af73b191196d567d974c3fb4782e96b386c000b36043852`;
+  the four-case alpha comparison has lambda-minima CSV SHA-256
+  `4880d641453b6617e59b81c4520485f737691985a0f2c4f2fc0023d2bc79b325`
+  and comparison-manifest SHA-256
+  `273c4fd58884129f15a9454dcfe0be5eb32d13fd12a8dc4cf7406f5c7faadab6`.
+  The alpha-1.2 R3x2 extension has evaluation-manifest SHA-256
+  `31d60e32e6405cade69d5cdb8d7e5dc31e7cfe7bb685782c6b5a235780fc49a1`
+  and metric-CSV SHA-256
+  `161faf6e20172482b42aacecde535ecec790a46e6f5f5853459bcd94acd79687`.
   The alpha-1.2 higher-noise check, which is not a selection, has
   evaluation-manifest SHA-256
   `341e5a1b43ee82aff850491c725f1d165c7d70928b4d1af2b1b9e34141bf7caf`
@@ -87,13 +102,15 @@ default merely because one metric has a numerical leader:
 - the noise-prewhitened MPRAGE reassessment is pending, so MPRAGE keeps its
   unwhitened `3e-2` and measured MPRAGE prewhitening stays opt-in. No
   unwhitened value may be relabeled as the prewhitened optimum;
-- the noise-prewhitened GRE native-R3x2 and LIN-low-resolution-R3x2
-  evaluations are pending; until they are reviewed, retrospective prewhitened
-  GRE Wavelet branches stay labeled unvalidated;
+- the retrospective prewhitened GRE Wavelet branches still use the shared
+  `1.5e-2`, and the retrospective default is still FISTA-r0. The measured
+  R3x2 and R3x3 optima above show that FISTA-r0 costs 5-21% per echo; any
+  change of the retrospective default needs the user's decision;
 - the alpha-1.2 prewhitened GRE run is a higher-noise check, not a selection.
-  Its pooled complex optima (`0.0209` R3x1, `0.0231` R3x3) are 1.32-1.38 times
-  the alpha-0.6 optima, against a predicted 1.34, which supports lambda
-  scaling with normalized noise; and
+  Its pooled complex optima (`0.0209` R3x1, `0.0210` native R3x2, `0.0147`
+  LIN-low-resolution R3x2, `0.0231` R3x3) are 1.32-1.39 times the alpha-0.6
+  optima, against a predicted 1.34, which supports lambda scaling with
+  normalized noise; and
 - the earlier shared-noise reference biased the GRE optimum low by 24-30% at
   R3x1 and 7-10% at R3x3, because the test and reference shared one noise
   realization. The legacy unwhitened GRE row was selected with that design and

@@ -786,12 +786,109 @@ def completed_manifest_reusable(
 
 
 NOISE_CONTROLLED_CASE_IDS = ("native_r3x1", NATIVE_R3X3_CASE_ID)
+# NIfTI array-axis conventions. The legacy convention reuses the measured
+# Pulseq Wave-GRE affine flips; on the product AdjGre source it yields a
+# point-inverted world image. It stays the default so that every existing
+# configuration and run root keeps its exact geometry. The product convention
+# must be selected explicitly and is verified against the scanner DICOM.
+NIFTI_ARRAY_AXIS_CONVENTION_FIELD = "nifti_array_axis_convention"
+LEGACY_NIFTI_ARRAY_AXIS_CONVENTION = "measured_wave_legacy"
+PRODUCT_ADJGRE_NIFTI_ARRAY_AXIS_CONVENTION = "product_adjgre"
+NIFTI_ARRAY_AXIS_CONVENTIONS = (
+    LEGACY_NIFTI_ARRAY_AXIS_CONVENTION,
+    PRODUCT_ADJGRE_NIFTI_ARRAY_AXIS_CONVENTION,
+)
 AIR_NOISE_PROFILE_DEFAULTS = {
     "threshold_fraction": 0.1,
     "smoothing_voxels": 9,
     "dilation_voxels": 12,
     "smoothing_positions": 9,
 }
+# A case extension adds cases to a finished format-version-4 run without
+# touching its files. It reuses the run's prepared noise split, operator, CSM,
+# references, and approved mask, and writes only below its own directories.
+CASE_EXTENSION_FIELD = "case_extension"
+R3X2_CASE_EXTENSION_NAME = "r3x2_cases"
+CASE_EXTENSION_CASE_IDS = {R3X2_CASE_EXTENSION_NAME: ("native_r3x2", "lin_low_resolution_r3x2")}
+
+
+def case_extension_sweep_name(name: str) -> str:
+    """Return the reconstruction/evaluation sweep name of one case extension.
+
+    Args:
+        name: Validated case-extension name, for example ``r3x2_cases``.
+
+    Returns:
+        ``coarse_<name>``; it names the extension's reconstruction,
+        evaluation, and figure directories next to the run's ``coarse`` ones.
+    """
+
+    return f"coarse_{name}"
+
+
+def validate_case_extension(config: Mapping[str, Any], base_lambdas: Sequence[float]) -> dict[str, Any] | None:
+    """Validate the optional ``case_extension`` block of a format-version-4 configuration.
+
+    An extension configuration is the finished run's configuration plus this
+    block. The block names the extension, its cases, the hash-bound base
+    configuration, and optional extra Wavelet lambdas that extend the run's
+    grid additively for the new cases only.
+
+    Args:
+        config: Parsed GRE sweep configuration.
+        base_lambdas: The run's validated Wavelet lambda grid.
+
+    Returns:
+        ``None`` without the block; otherwise the name, case ids, base
+        configuration binding, sweep name, extra lambdas, and the extension's
+        FISTA-r0 plus Wavelet candidate settings.
+
+    Raises:
+        ValueError: If the block appears outside format version 4, names an
+            unknown extension or other cases, lacks an absolute base path and
+            SHA-256, or lists extra lambdas that are invalid or already in the grid.
+    """
+
+    if CASE_EXTENSION_FIELD not in config:
+        return None
+    if config.get("format_version") != 4:
+        raise ValueError(f"{CASE_EXTENSION_FIELD} is only accepted by format_version 4.")
+    block = config[CASE_EXTENSION_FIELD]
+    if not isinstance(block, Mapping) or set(block) - {
+        "name",
+        "case_ids",
+        "base_config",
+        "additional_wavelet_lambdas",
+    }:
+        raise ValueError(f"{CASE_EXTENSION_FIELD} accepts name, case_ids, base_config, additional_wavelet_lambdas.")
+    name = block.get("name")
+    if name not in CASE_EXTENSION_CASE_IDS:
+        raise ValueError(f"{CASE_EXTENSION_FIELD}.name must be one of {sorted(CASE_EXTENSION_CASE_IDS)}.")
+    if block.get("case_ids") != list(CASE_EXTENSION_CASE_IDS[name]):
+        raise ValueError(f"{CASE_EXTENSION_FIELD}.case_ids must be {list(CASE_EXTENSION_CASE_IDS[name])}.")
+    base = block.get("base_config")
+    if (
+        not isinstance(base, Mapping)
+        or set(base) != {"path", "sha256"}
+        or not Path(str(base.get("path", ""))).expanduser().is_absolute()
+        or not _is_sha256(base.get("sha256"))
+    ):
+        raise ValueError(f"{CASE_EXTENSION_FIELD}.base_config requires an absolute path and SHA-256.")
+    extra = tuple(float(value) for value in block.get("additional_wavelet_lambdas", ()))
+    if extra and (set(extra) & {float(value) for value in base_lambdas}):
+        raise ValueError("additional_wavelet_lambdas must not repeat lambdas of the run's grid.")
+    if extra:
+        wavelet_only_candidate_settings(extra)
+    lambdas = sorted({float(value) for value in base_lambdas} | set(extra))
+    return {
+        "name": name,
+        "case_ids": list(CASE_EXTENSION_CASE_IDS[name]),
+        "base_config": {"path": str(base["path"]), "sha256": str(base["sha256"])},
+        "sweep_name": case_extension_sweep_name(name),
+        "additional_wavelet_lambdas": list(extra),
+        "wavelet_lambdas": lambdas,
+        "candidate_settings": wavelet_only_candidate_settings(lambdas),
+    }
 
 
 def validate_noise_protocol(noise: Any) -> dict[str, Any]:
@@ -845,6 +942,40 @@ def validate_noise_protocol(noise: Any) -> dict[str, Any]:
     return normalized
 
 
+def validate_nifti_array_axis_convention(config: Mapping[str, Any]) -> str:
+    """Resolve the optional NIfTI array-axis convention of one configuration.
+
+    Args:
+        config: Parsed GRE sweep configuration. The optional
+            ``nifti_array_axis_convention`` field names one entry of
+            ``NIFTI_ARRAY_AXIS_CONVENTIONS``.
+
+    Returns:
+        The configured convention, or the legacy measured-Wave convention when
+        the field is absent.
+
+    Raises:
+        ValueError: If the field names an unknown convention, or appears in a
+            format-version 1-3 configuration. Those historical formats reuse
+            artifacts written under the legacy geometry and stay frozen on it.
+    """
+
+    if NIFTI_ARRAY_AXIS_CONVENTION_FIELD not in config:
+        return LEGACY_NIFTI_ARRAY_AXIS_CONVENTION
+    if config.get("format_version") != 4:
+        raise ValueError(
+            f"{NIFTI_ARRAY_AXIS_CONVENTION_FIELD} is only accepted by format_version 4; "
+            "historical formats keep the legacy GRE NIfTI geometry."
+        )
+    value = config[NIFTI_ARRAY_AXIS_CONVENTION_FIELD]
+    if value not in NIFTI_ARRAY_AXIS_CONVENTIONS:
+        raise ValueError(
+            f"{NIFTI_ARRAY_AXIS_CONVENTION_FIELD} must be one of {list(NIFTI_ARRAY_AXIS_CONVENTIONS)}, "
+            f"got {value!r}."
+        )
+    return str(value)
+
+
 def validate_synthstrip_brain_mask(brain: Any) -> dict[str, Any]:
     """Validate the format-version-4 SynthStrip brain-mask candidate settings.
 
@@ -889,12 +1020,14 @@ def validate_config_document(config: Mapping[str, Any]) -> dict[str, Any]:
         config: Parsed ignored local configuration document.
 
     Returns:
-        Resolved output identity, geometry, masks, and exact coarse job count.
+        Resolved output identity, geometry, masks, NIfTI array-axis convention
+        (legacy when not configured), and exact coarse job count.
     """
 
     format_version = config.get("format_version")
     if format_version not in {1, 2, 3, 4} or config.get("workflow") != WORKFLOW_NAME:
         raise ValueError("Unsupported GRE sweep configuration schema.")
+    nifti_array_axis_convention = validate_nifti_array_axis_convention(config)
     geometry = config.get("geometry")
     if not isinstance(geometry, Mapping):
         raise ValueError("geometry must be an object.")
@@ -1040,7 +1173,9 @@ def validate_config_document(config: Mapping[str, Any]) -> dict[str, Any]:
         if format_version in {3, 4}
         else coarse_candidate_settings()
     )
+    extension = validate_case_extension(config, wavelet_lambdas)
     return {
+        CASE_EXTENSION_FIELD: extension,
         "output_parent": str(output_parent),
         "run_name": run_name,
         "run_root": str(output_parent / run_name),
@@ -1051,6 +1186,7 @@ def validate_config_document(config: Mapping[str, Any]) -> dict[str, Any]:
         "format_version": int(format_version),
         "noise": validate_noise_protocol(config.get("noise")) if format_version == 4 else None,
         "brain_mask_settings": brain_settings if format_version == 4 else None,
+        NIFTI_ARRAY_AXIS_CONVENTION_FIELD: nifti_array_axis_convention,
         "virtual_coils": int(virtual_coils),
         "wavelet_lambdas": list(wavelet_lambdas),
         "candidate_settings": settings,

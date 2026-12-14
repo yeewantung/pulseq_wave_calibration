@@ -1,0 +1,92 @@
+{
+  "format_version": 1,
+  "workflow": "synthetic_wave_mprage_noise_controlled_sweep",
+  "output_parent": "/path/to/output_parent",
+  "run_name": "mprage_noise_controlled_alpha0p6",
+  "case_ids": [
+    "native_r3x1",
+    "native_r3x3"
+  ],
+  "inputs": {
+    "source_twix": "/path/to/r1_product_mprage.dat",
+    "sequence": "/path/to/mprage_wave_R1-1_R2-3_SAG.seq",
+    "dicom_globs": [
+      "/path/to/dicom/mprage_series*"
+    ]
+  },
+  "noise": {
+    "prewhitening": true,
+    "independent_reference": {
+      "alpha": 0.6,
+      "seed": 20261212
+    }
+  },
+  "geometry": {
+    "native_matrix_ro_lin_par": [
+      256,
+      256,
+      256
+    ],
+    "fov_mm_ro_lin_par": [
+      256.0,
+      256.0,
+      256.0
+    ],
+    "extended_wave_readout": 1024
+  },
+  "sampling": {
+    "mask_kind": "pure_cartesian_image_lattice"
+  },
+  "coil_compression": {
+    "physical_coils": 64,
+    "virtual_coils": 24,
+    "partition_chunk": 8,
+    "readout_step": 4,
+    "covariance": "whitened_single_volume"
+  },
+  "csm": {
+    "calibration_source": "test_source",
+    "calibration_size_ro_lin_par": [
+      32,
+      32,
+      32
+    ],
+    "ecalib_maps": 1,
+    "ecalib_crop": 0.6
+  },
+  "brain_mask": {
+    "method": "synthstrip",
+    "source_case": "native_r3x1",
+    "source_echo": 1,
+    "freesurfer_home": "/path/to/freesurfer",
+    "border_mm": 1.0,
+    "threads": 8
+  },
+  "sweep": {
+    "mode": "wavelet_only",
+    "wavelet_lambdas": [
+      0.01,
+      0.015,
+      0.02,
+      0.025,
+      0.03,
+      0.035,
+      0.04,
+      0.045,
+      0.05,
+      0.06,
+      0.07,
+      0.08,
+      0.1,
+      0.125,
+      0.15
+    ],
+    "iterations": 100,
+    "tolerance": 1e-06
+  },
+  "runtime": {
+    "backend": "gpu",
+    "bart": "bart",
+    "fft_workers": 8
+  }
+}

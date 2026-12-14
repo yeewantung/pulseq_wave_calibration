@@ -7,6 +7,7 @@
     "native_r3x1",
     "native_r3x3"
   ],
+  "nifti_array_axis_convention": "product_adjgre",
   "inputs": {
     "source_twix": "/path/to/r1_product_gre_two_echo.dat",
     "sequence": "/path/to/gre_wave_Ry3_Rz1.seq",
