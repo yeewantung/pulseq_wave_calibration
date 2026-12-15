@@ -71,7 +71,7 @@ MBPeakB1Ex_uT 5.19008362
 MBPeakB1RefFirst_uT 5.53610015 
 MBPeakB1RefRepeat_uT 5.07473694 
 MBPeakB1Ref_uT 5.53610015 
-MBPulseMatFile /Users/yiyund/Code_mgh/sources/published_code/wave-tse-product-rf/seq/rf_pulses/mb1_tse_product_control_RFlowSAR_rf_gz.mat 
+MBPulseMatFile mb1_tse_product_control_RFlowSAR_rf_gz.mat 
 MBRFEnergyEx_uT2ms 26.4684855 
 MBRFEnergyRefFirst_uT2ms 47.1211343 
 MBRFEnergyRefRepeat_uT2ms 39.5899759 
@@ -98,7 +98,7 @@ Ny 440
 Ny_meas 440 
 Nz 50 
 OrientationMapping TRA 
-OutputPath /Users/yiyund/Code_mgh/scan_protocols/20261109_tse/ 
+OutputPath 20261109_tse 
 PartialFourierEnabled 0 
 PartialFourierFactor 1 
 PhaseResolution 1 
@@ -137,7 +137,7 @@ RFScreenTargetTE 0.1153896
 RFSimulationScreened 0 
 RFSliceTranslationMode realized_Gz_integral_about_RF_center 
 RFSourceDsvTxMode fixed_cp_2tx_to_logical 
-RFSourceSequence /autofs/cluster/berkin/yiyun/sources/pulseq_basic/tse_dsv_seq/TSE_options_forYiyun/tse_clinical_MB1_GRAPPA2_RFlowSAR/SimulationProtocol.seq 
+RFSourceSequence SimulationProtocol.seq 
 RFSourceSequenceSha256 7b2193a0ff892cfa95682e21cb57a59b246a632f50dc003d6f24bf1dec587930 
 RFStretchFactors 1 1 1 
 RFValidatedEchoSpacingCount 0 
@@ -231373,4 +231373,4 @@ num_samples 2
 # preceding [SIGNATURE] BELONGS to the signature (and needs to be sripped away
 # for recalculating/verification)
 Type md5
-Hash ecc8d022fcb17a1bb6a9499c5c9fdbdc
+Hash 9dd0cc46e1844524350c8700074bc8b3
