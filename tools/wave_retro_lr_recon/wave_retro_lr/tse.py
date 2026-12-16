@@ -60,7 +60,9 @@ PINNED_WAVE_TSE = Path("external") / "wave-tse"
 WAVE_TSE_RECON_SCRIPT = Path("recon") / "recon_wave_tse_from_twix_nifti.py"
 _UPSTREAM_MODULE = "recon_wave_tse_from_twix_nifti"
 
-TSE_DEFAULT_VIRTUAL_COILS = 20
+# The MPRAGE and GRE default; the pinned wave-tse command line itself defaults
+# to 20. A receive array with fewer channels needs an explicit smaller count.
+TSE_DEFAULT_VIRTUAL_COILS = 24
 TSE_DEFAULT_ESPIRIT_CROP = 0.8
 TSE_DEFAULT_LR_PE_RESOLUTION_MM = 1.0
 TSE_DEFAULT_MAX_ITERATIONS = 800
@@ -1191,9 +1193,22 @@ def check_tse_inputs(
     described = json.loads(json.dumps(up.json_ready(up.describe_inputs(inputs["tse"]))))
 
     def load_audit(folder: Path, source: str) -> TseInputCheck:
-        """Load the audit and encoding written by the pinned audit stage."""
+        """Load the audit and encoding written by the pinned audit stage.
+
+        Raises:
+            TseInputError: If the scan has fewer receive channels than the
+                requested virtual coils; the pinned calibration would stop
+                only after writing to the output root.
+        """
 
         audit = _load_json(folder / "reports" / "acquisition_audit.json")
+        channels = audit.get("physical_coils")
+        if channels is not None and count > int(channels):
+            raise TseInputError(
+                f"The TWIX file has {int(channels)} receive channels, fewer than the {count} "
+                f"virtual coils requested; pass --virtual-coils {int(channels)} or fewer. "
+                "Nothing was written to the output root."
+            )
         with np.load(folder / "cache" / "encoding.npz", allow_pickle=False) as saved:
             encoding = {key: saved[key] for key in saved.files}
         return TseInputCheck(audit=audit, encoding=encoding, meta=meta, source=source)

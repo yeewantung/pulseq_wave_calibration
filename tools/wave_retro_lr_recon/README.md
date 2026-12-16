@@ -80,8 +80,8 @@ GRE supports the same count-specific standard reconstruction profiles but
 intentionally excludes ROVir and N4. The single `OUTPUT_ROOT/nifti_collection/` keeps complete `vccN`
 and MPRAGE ROVir variants additive.
 
-Wave-TSE has its own defaults: 20 virtual coils, ESPIRiT crop 0.8 and
-lambda-0 CG-SENSE below `OUTPUT_ROOT/vcc20/{normal,retro}`. It has no
+Wave-TSE uses the same 24 virtual coils, with its own ESPIRiT crop 0.8 and
+lambda-0 CG-SENSE below `OUTPUT_ROOT/vcc24/{normal,retro}`. It has no
 reconstruction profiles: every completed solution of the pinned implementation
 is one collection branch named by its file tag (`lambda0_crop0p8` by default).
 ROVir, N4, the prewhitening switch, custom CSM and the metal mode do not apply
@@ -782,8 +782,12 @@ pinned reports record the resolved location of the calibration folder, so an
 output root that was moved or copied after its normal run is rejected too:
 move it back, or reconstruct into a new output root.
 
-The normal and retrospective launchers default to 20 virtual coils
-(`--virtual-coils N`) and `--espirit-crop 0.8`. The calibration always stores uncropped unit-RSS maps;
+The normal and retrospective launchers default to 24 virtual coils
+(`--virtual-coils N`, as for MPRAGE and GRE; the pinned command line itself
+defaults to 20) and `--espirit-crop 0.8`. The count cannot exceed the receive
+channels of the scan: the input check stops before writing anything when it
+does, and an 18-channel acquisition, for example, needs `--virtual-coils 18`
+or fewer. The calibration always stores uncropped unit-RSS maps;
 the crop zeroes them where the largest ESPIRiT eigenvalue is not above the
 value, which keeps an accelerated solve from amplifying noise outside the
 object. Results carry the crop in their file tag (`lambda0_crop0p8`;
@@ -793,7 +797,7 @@ PyTorch, `--csm-device INDEX` runs ESPIRiT on that GPU (needs CuPy), and
 `--csm-workers N` runs CPU ESPIRiT in N processes.
 
 ```text
-OUTPUT_ROOT/vcc20/
+OUTPUT_ROOT/vcc24/
 ├── normal/                      # output folder of the pinned command line
 │   ├── calibration/             # coil basis, 3D-ACS coil maps, Wave PSF fit
 │   ├── arrays/ cache/ figures/ logs/ reports/
@@ -817,7 +821,7 @@ scripts/sample_tse_normal_recon.sh \
 Omit `-g` for the CPU. The same command reconstructs an MB2 or an MB1 scan:
 after the input check, the scan is reconstructed at its measured resolution
 and prospective acceleration, for the reference protocol MB2 x R1 or
-MB1 x R1 at `0.5 x 0.5 x 3 mm`, into `OUTPUT_ROOT/vcc20/normal`. MB2 groups
+MB1 x R1 at `0.5 x 0.5 x 3 mm`, into `OUTPUT_ROOT/vcc24/normal`. MB2 groups
 are solved by CG-SENSE over both bands; an MB1 scan is solved slice by slice
 after the pinned single-band slice-mapping check (CG-SENSE with Wave, an
 exact least-squares coil combination for a complete no-Wave grid). The
@@ -989,8 +993,8 @@ OUTPUT_ROOT/nifti_collection/
 
 TSE code and unit contracts are complete. The normal launcher reproduces the
 pinned command line exactly. The full workflow (input check, normal,
-retrospective default batch, collection) has been run on in-vivo MB2 x R1
-and MB1 x R1 Wave scans of the `seq_tse/` sequences, and the input check
+retrospective default batch, collection) has been run, with 20 virtual coils,
+on in-vivo MB2 x R1 and MB1 x R1 Wave scans of the `seq_tse/` sequences, and the input check
 rejected both swapped TWIX/sequence pairs before writing anything; earlier
 versions were also run on single-band no-Wave and MB2 Wave phantom Ry 1
 scans. Retrospective and synthetic MB2 output should not be described as

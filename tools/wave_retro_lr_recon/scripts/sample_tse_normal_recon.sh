@@ -15,14 +15,14 @@ usage() {
     echo "       [--psf-fit-range START STOP] [--psf-low-amplitude-c-fallback]"
     echo "       [-- EXTRA_PINNED_OPTIONS...]"
     echo "MB1 and MB2 scans are both accepted; the sequence must be the one that acquired TWIX.dat."
-    echo "Defaults: --virtual-coils 20, --espirit-crop 0.8, CPU. -g runs the solver on CUDA;"
+    echo "Defaults: --virtual-coils 24, --espirit-crop 0.8, CPU. -g runs the solver on CUDA;"
     echo "--csm-device INDEX runs ESPIRiT on that GPU (needs CuPy). Options after -- go unchanged"
     echo "to the pinned command line, for example --l1-threshold-multiple 0.5."
 }
 if [[ "${1:-}" == -h || "${1:-}" == --help ]]; then usage; exit 0; fi
 [[ $# -ge 3 ]] || { usage >&2; exit 2; }
 TWIX_FILE="$1"; OUTPUT_ROOT="${2%/}"; SEQUENCE_FILE="$3"; shift 3
-VIRTUAL_COILS=20; ESPIRIT_CROP="0.8"; USE_GPU=false
+VIRTUAL_COILS=24; ESPIRIT_CROP="0.8"; USE_GPU=false
 TSE_PEORDER=""; CSM_DEVICE="-1"; CSM_WORKERS=1; THREADS=""
 MAX_ITERATIONS=800; TOLERANCE="1e-6"; MIN_FREE_GIB=10
 PSF_FIT_START=""; PSF_FIT_STOP=""; PSF_C_FALLBACK=false

@@ -663,7 +663,7 @@ class TseInputCheckTests(unittest.TestCase):
         self.pinned.write_text(
             textwrap.dedent(
                 """
-                import json, sys
+                import json, os, sys
                 from pathlib import Path
                 import numpy as np
                 args = sys.argv[1:]
@@ -679,6 +679,8 @@ class TseInputCheckTests(unittest.TestCase):
                 (output / "cache").mkdir()
                 audit = {"MB": 1, "Ry": 1, "wave": True, "wave_y": True, "wave_z": False,
                          "matrix": [8, 8, 2], "missing_final_adcs": []}
+                if "FAKE_PHYSICAL_COILS" in os.environ:
+                    audit["physical_coils"] = int(os.environ["FAKE_PHYSICAL_COILS"])
                 (output / "reports" / "acquisition_audit.json").write_text(json.dumps(audit))
                 np.savez(output / "cache" / "encoding.npz", phase=np.ones((2, 1, 8), np.complex64),
                          mask=np.ones((2, 8), np.float32), mapping=np.array([1, 0]),
@@ -761,7 +763,7 @@ class TseInputCheckTests(unittest.TestCase):
 
         import json
 
-        normal = self.root / "out" / "vcc20" / "normal"
+        normal = self.root / "out" / "vcc24" / "normal"
         (normal / "reports").mkdir(parents=True)
         (normal / "cache").mkdir()
         inputs = self.fake.resolve_inputs(
@@ -787,7 +789,7 @@ class TseInputCheckTests(unittest.TestCase):
 
         import json
 
-        normal = self.root / "out" / "vcc20" / "normal"
+        normal = self.root / "out" / "vcc24" / "normal"
         (normal / "reports").mkdir(parents=True)
         (normal / "cache").mkdir()
         inputs = self.fake.resolve_inputs(
@@ -813,10 +815,45 @@ class TseInputCheckTests(unittest.TestCase):
             check = check_tse_inputs(self.twix, self.seq, output_root=self.root / "out", extra_args=extra)
             self.assertEqual(check.source, "existing normal audit")
 
-        manifest["calibration_dir"] = str(self.root / "old_place" / "vcc20" / "normal" / "calibration")
+        manifest["calibration_dir"] = str(self.root / "old_place" / "vcc24" / "normal" / "calibration")
         manifest_path.write_text(json.dumps(manifest))
         with self.assertRaisesRegex(TseInputError, "moved or copied after its normal reconstruction"):
             check_tse_inputs(self.twix, self.seq, output_root=self.root / "out")
+
+
+    def test_too_few_receive_channels_stop_before_writing(self) -> None:
+        """Refuse more virtual coils than receive channels from either audit source.
+
+        Returns:
+            None.
+        """
+
+        import json
+        import os
+        from unittest import mock
+
+        output_root = self.root / "out"
+        with mock.patch.dict(os.environ, {"FAKE_PHYSICAL_COILS": "18"}):
+            with self.assertRaisesRegex(TseInputError, "18 receive channels, fewer than the 24"):
+                check_tse_inputs(self.twix, self.seq, output_root=output_root)
+            self.assertFalse(output_root.exists())
+            check = check_tse_inputs(self.twix, self.seq, output_root=output_root, virtual_coils=18)
+            self.assertEqual(check.audit["physical_coils"], 18)
+
+        normal = output_root / "vcc24" / "normal"
+        (normal / "reports").mkdir(parents=True)
+        (normal / "cache").mkdir()
+        inputs = self.fake.resolve_inputs(
+            SimpleNamespace(tse_twix=self.twix, tse_seq=self.seq, tse_peorder=None)
+        )
+        manifest = {"tse": self.fake.describe_inputs(inputs["tse"])}
+        (normal / "reports" / "input_manifest.json").write_text(json.dumps(manifest))
+        audit = {"MB": 1, "Ry": 1, "wave": True, "matrix": [8, 8, 2], "missing_final_adcs": [],
+                 "physical_coils": 20}
+        (normal / "reports" / "acquisition_audit.json").write_text(json.dumps(audit))
+        np.savez(normal / "cache" / "encoding.npz", **_measured_encoding(groups=2, ny=8))
+        with self.assertRaisesRegex(TseInputError, "pass --virtual-coils 20 or fewer"):
+            check_tse_inputs(self.twix, self.seq, output_root=output_root)
 
 
 class TseRegistrationTests(unittest.TestCase):
@@ -1034,7 +1071,7 @@ class TseSampleCommandTests(unittest.TestCase):
         self.assertEqual(Path(check[0]).name, "tse_input_check.py")
         self.assertEqual(check[1:3], ["scan.dat", "scan.seq"])
         self.assertEqual(check[check.index("--output-root") + 1], "out")
-        self.assertEqual(check[check.index("--virtual-coils") + 1], "20")
+        self.assertEqual(check[check.index("--virtual-coils") + 1], "24")
         self.assertEqual(check[check.index("--") + 1:], ["--l1-threshold-multiple", "0.5"])
         self.assertNotIn("--retro", check)
         call = calls[1]
@@ -1042,8 +1079,8 @@ class TseSampleCommandTests(unittest.TestCase):
         for option, value in (
             ("--tse-twix", "scan.dat"),
             ("--tse-seq", "scan.seq"),
-            ("--output-dir", "out/vcc20/normal"),
-            ("--virtual-coils", "20"),
+            ("--output-dir", "out/vcc24/normal"),
+            ("--virtual-coils", "24"),
             ("--espirit-crop", "0.8"),
             ("--device", "cuda"),
             ("--l1-threshold-multiple", "0.5"),

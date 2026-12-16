@@ -299,8 +299,8 @@ scripts/sample_tse_retro_lr_recon.sh --help
 scripts/sample_tse_nifti_collection.sh --help
 ```
 
-The TSE commands default to 20 virtual coils and write below
-`OUTPUT_ROOT/vcc20`; they have no reconstruction-profile flags.
+The TSE commands default to 24 virtual coils and write below
+`OUTPUT_ROOT/vcc24`; they have no reconstruction-profile flags.
 
 `sample_mprage_rovir_recon.sh` requires accepted prepared MPRAGE inputs and the
 case-matched PSF, but not a completed standard CSM, FISTA reconstruction, or
