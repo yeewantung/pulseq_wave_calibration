@@ -34,8 +34,9 @@ def _parser() -> argparse.ArgumentParser:
         "--require-retro",
         action="store_true",
         help=(
-            "Require complete native-grid R2, R3 and R4 cases, and a completed "
-            "reconstruction in every started case."
+            "Require the complete default retrospective batch of the measured multiband "
+            "factor (MB1: native and synthetic-mb2 R2, R3, R4; MB2: native R3, R5), and a "
+            "completed reconstruction in every started case."
         ),
     )
     return parser

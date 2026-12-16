@@ -5,6 +5,8 @@ set -euo pipefail
 
 usage() {
     echo "Usage: $0 OUTPUT_ROOT [--require-retro]"
+    echo "--require-retro requires the default retrospective batch of the measured multiband"
+    echo "factor (MB1: native and synthetic-mb2 R2, R3, R4; MB2: native R3, R5)."
 }
 
 if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then usage; exit 0; fi

@@ -1,8 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Reconstruct one measured Wave-TSE scan with the pinned wave-tse command line
-# into OUTPUT_ROOT/vccN/normal (audit, calibration and lambda-0 CG-SENSE).
+# Reconstruct one measured Wave-TSE scan, MB1 or MB2, with the pinned wave-tse
+# command line into OUTPUT_ROOT/vccN/normal (audit, calibration and lambda-0
+# CG-SENSE). The multiband factor, PE acceleration and Wave axes come from the
+# data and the sequence; an input check first confirms that the sequence (and
+# its PE-order sidecar) acquired the TWIX file and stops before anything is
+# written to OUTPUT_ROOT otherwise.
 
 usage() {
     echo "Usage: $0 TWIX.dat OUTPUT_ROOT SEQUENCE.seq [--virtual-coils N] [--espirit-crop C] [-g]"
@@ -10,6 +14,7 @@ usage() {
     echo "       [--max-iterations N] [--tolerance VALUE] [--min-free-gib GIB]"
     echo "       [--psf-fit-range START STOP] [--psf-low-amplitude-c-fallback]"
     echo "       [-- EXTRA_PINNED_OPTIONS...]"
+    echo "MB1 and MB2 scans are both accepted; the sequence must be the one that acquired TWIX.dat."
     echo "Defaults: --virtual-coils 20, --espirit-crop 0.8, CPU. -g runs the solver on CUDA;"
     echo "--csm-device INDEX runs ESPIRiT on that GPU (needs CuPy). Options after -- go unchanged"
     echo "to the pinned command line, for example --l1-threshold-multiple 0.5."
@@ -58,6 +63,13 @@ WAVE_TSE_RECON="$SCRIPT_DIR/../../../external/wave-tse/recon/recon_wave_tse_from
 NORMAL_ROOT="$OUTPUT_ROOT/vcc$VIRTUAL_COILS/normal"
 command -v python >/dev/null || { echo "Error: python is not on PATH." >&2; exit 2; }
 [[ -f "$WAVE_TSE_RECON" ]] || { echo "Error: pinned wave-tse is missing; run 'git submodule update --init external/wave-tse' in the repository root." >&2; exit 2; }
+
+# Input check: the pinned audit runs into a temporary folder first (or an
+# earlier passed audit of the same files is reused), so a TWIX file given with
+# a sequence that did not acquire it stops here, before OUTPUT_ROOT is written.
+CHECK_ARGS=("$TWIX_FILE" "$SEQUENCE_FILE" --output-root "$OUTPUT_ROOT" --virtual-coils "$VIRTUAL_COILS")
+[[ -n "$TSE_PEORDER" ]] && CHECK_ARGS+=(--tse-peorder "$TSE_PEORDER")
+python "$SCRIPT_DIR/tse_input_check.py" "${CHECK_ARGS[@]}" -- ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
 
 RECON_ARGS=(--tse-twix "$TWIX_FILE" --tse-seq "$SEQUENCE_FILE" --output-dir "$NORMAL_ROOT" --virtual-coils "$VIRTUAL_COILS" --espirit-crop "$ESPIRIT_CROP")
 RECON_ARGS+=(--csm-device "$CSM_DEVICE" --csm-workers "$CSM_WORKERS" --max-iterations "$MAX_ITERATIONS" --tolerance "$TOLERANCE" --min-free-gib "$MIN_FREE_GIB")

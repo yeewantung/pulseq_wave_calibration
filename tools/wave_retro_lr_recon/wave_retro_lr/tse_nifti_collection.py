@@ -1,7 +1,9 @@
 """Collect validated Wave-TSE magnitude and phase NIfTIs without masking.
 
 Sources are the typed output folders of the pinned wave-tse implementation:
-``OUTPUT_ROOT/vccN/normal`` and ``OUTPUT_ROOT/vccN/retro/<case>``. Every
+``OUTPUT_ROOT/vccN/normal`` (an MB1 or MB2 scan) and
+``OUTPUT_ROOT/vccN/retro/<case>`` (measured-multiband cases and, for an MB1
+scan, synthetic MB2 cases). Every
 solution of a folder carries a file tag (``lambda0``, ``lambda0_crop0p8``, an
 L1 tag, ...) and is complete once ``reports/<tag>_completed.json`` exists; each
 tag becomes one branch of the collection. The NIfTI files are copied byte for
@@ -30,7 +32,8 @@ from .bart_io import sha256_file
 from .standard import STANDARD_VARIANT_PATTERN
 from .tse import (
     RETRO_CASE_REPORT,
-    TSE_RETRO_CASE_SPECS,
+    SYNTHETIC_MB2_GRID,
+    default_retro_case_specs,
     normal_geometry_id,
     pe_index_map,
 )
@@ -55,9 +58,10 @@ def build_tse_nifti_collection(
     Args:
         output_root: Reconstruction root that holds ``vccN/normal`` and the
             optional ``vccN/retro/<case>`` folders.
-        require_retro: Require the default retrospective batch (native-grid
-            R 2, 3 and 4) to be complete in every ``vccN`` tree, and every
-            started retrospective case to be complete.
+        require_retro: Require the default retrospective batch of the
+            measured multiband factor to be complete in every ``vccN`` tree
+            (MB1: native and synthetic MB2 R 2, 3 and 4; MB2: native R 3 and
+            5), and every started retrospective case to be complete.
 
     Returns:
         JSON-native collection manifest installed with the copied files.
@@ -324,7 +328,12 @@ def _discover_variant(
             case_location=NORMAL_LOCATION,
             matrix=matrix,
             voxel_mm=voxel_mm,
-            acquisition=dict(acquisition, pe_acceleration=int(audit["Ry"]), retrospective=False),
+            acquisition=dict(
+                acquisition,
+                pe_acceleration=int(audit["Ry"]),
+                retrospective=False,
+                synthetic_multiband=False,
+            ),
             case=None,
         )
         for tag in normal_tags
@@ -367,7 +376,11 @@ def _discover_variant(
                 matrix=[int(value) for value in report["geometry"]["matrix"]],
                 voxel_mm=[float(value) for value in report["geometry"]["voxel_mm"]],
                 acquisition=dict(
-                    acquisition, pe_acceleration=int(case["acceleration"]), retrospective=True
+                    acquisition,
+                    multiband=int(case["multiband"]),
+                    pe_acceleration=int(case["acceleration"]),
+                    retrospective=True,
+                    synthetic_multiband=case["grid"] == SYNTHETIC_MB2_GRID,
                 ),
                 case=report,
             )
@@ -380,7 +393,7 @@ def _discover_variant(
     if require_retro:
         absent = [
             f"{grid} R{acceleration}"
-            for grid, acceleration in TSE_RETRO_CASE_SPECS
+            for grid, acceleration in default_retro_case_specs(int(audit["MB"]))
             if (grid, acceleration) not in complete_cases
         ]
         if absent:
@@ -417,11 +430,14 @@ def _acquisition_record(audit: Mapping[str, Any], virtual_coils: int) -> dict[st
 
     Returns:
         Multiband factor, measured acceleration, Wave axes, timing, measured
-        matrix and voxel size, and the coil counts.
+        matrix and voxel size, and the coil counts. A synthetic MB2 case
+        replaces ``multiband`` by 2; ``measured_multiband`` stays that of the
+        scan.
     """
 
     return {
         "multiband": int(audit["MB"]),
+        "measured_multiband": int(audit["MB"]),
         "measured_pe_acceleration": int(audit["Ry"]),
         "wave": bool(audit["wave"]),
         "wave_y": bool(audit.get("wave_y", False)),
@@ -476,7 +492,9 @@ def _validate_retro_report(
 
     Raises:
         ValueError: If the case names another folder, another measured scan,
-            another coil basis or a geometry that its definition does not give.
+            another coil basis, a multiband factor that its kind does not
+            give (synthetic MB2 needs an MB1 scan) or a geometry that its
+            definition does not give.
     """
 
     case = dict(report.get("case", {}))
@@ -492,6 +510,17 @@ def _validate_retro_report(
         source.get("measured_multiband", 0)
     ) != int(audit["MB"]):
         raise ValueError(f"Retrospective case {case_dir.name} states another measured geometry.")
+    synthetic = case.get("grid") == SYNTHETIC_MB2_GRID
+    expected_multiband = 2 if synthetic else int(audit["MB"])
+    if (
+        int(case.get("multiband", 0)) != expected_multiband
+        or int(case.get("source_multiband", audit["MB"])) != int(audit["MB"])
+        or (synthetic and (int(audit["MB"]) != 1 or "synthetic_mb2" not in report))
+    ):
+        raise ValueError(
+            f"Retrospective case {case_dir.name} states a multiband factor that its kind and "
+            "the measured scan do not give."
+        )
     recorded = report.get("normal_calibration", {}).get("coil_basis_sha256")
     if basis_sha256 is not None and recorded != basis_sha256:
         raise ValueError(
@@ -745,6 +774,20 @@ def _sidecar(
             if key in case.get("sampling", {})
         }
         sidecar["inter_band_phase"] = case.get("inter_band_phase")
+        if "synthetic_mb2" in case:
+            sidecar["synthetic_mb2"] = {
+                key: case["synthetic_mb2"][key]
+                for key in (
+                    "pairing",
+                    "physical_pairs_0based",
+                    "band_separation_mm_min_max",
+                    "caipi_shift_fraction_of_fov",
+                    "caipi_convention",
+                    "wave_axes",
+                    "noise",
+                )
+                if key in case["synthetic_mb2"]
+            }
     return sidecar
 
 
@@ -817,6 +860,7 @@ def _materialize_variant(
                 "retrospective": source["case"] is not None,
                 "pe_acceleration": source["acquisition"]["pe_acceleration"],
                 "multiband": source["acquisition"]["multiband"],
+                "synthetic_multiband": source["acquisition"]["synthetic_multiband"],
                 "shape_xyz": source["shape_xyz"],
                 "voxel_size_mm": source["voxel_size_mm"],
                 "espirit_crop": source["espirit_crop"],

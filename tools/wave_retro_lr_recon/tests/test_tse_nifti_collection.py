@@ -24,7 +24,8 @@ from wave_retro_lr.tse import (  # noqa: E402
     LOW_RESOLUTION_GRID,
     NATIVE_GRID,
     RETRO_CASE_REPORT,
-    TSE_RETRO_CASE_SPECS,
+    SYNTHETIC_MB2_GRID,
+    default_retro_case_specs,
     pe_index_map,
     plan_tse_retro_case,
 )
@@ -119,12 +120,13 @@ def _write_solution(
     )
 
 
-def _write_normal(variant: Path, *, virtual_coils: int = 20) -> None:
-    """Write a completed normal MB2 x R1 Wave-TSE folder.
+def _write_normal(variant: Path, *, virtual_coils: int = 20, multiband: int = 2) -> None:
+    """Write a completed normal MBn x R1 Wave-TSE folder.
 
     Args:
         variant: ``OUTPUT_ROOT/vccN`` folder.
         virtual_coils: Coil count recorded in the input manifest.
+        multiband: Measured SMS factor; MB1 scans carry the y-only Wave.
 
     Returns:
         None.
@@ -151,7 +153,7 @@ def _write_normal(variant: Path, *, virtual_coils: int = 20) -> None:
     (normal / "reports" / "acquisition_audit.json").write_text(
         json.dumps(
             {
-                "MB": 2, "Ry": 1, "wave": True, "wave_y": True, "wave_z": True,
+                "MB": multiband, "Ry": 1, "wave": True, "wave_y": True, "wave_z": multiband == 2,
                 "matrix": [NX, NY, NSLICES], "voxel_mm": VOXEL_MM, "physical_coils": 4,
                 "esp_s": 0.0153, "te_s": 0.107, "tr_s": 7.5,
             }
@@ -164,23 +166,30 @@ def _write_normal(variant: Path, *, virtual_coils: int = 20) -> None:
 
 
 def _write_retro_case(
-    variant: Path, grid: str, acceleration: int, *, completed: bool = True, seed: int = 2
+    variant: Path,
+    grid: str,
+    acceleration: int,
+    *,
+    completed: bool = True,
+    seed: int = 2,
+    multiband: int = 2,
 ) -> Path:
     """Write one retrospective case folder beside the normal one.
 
     Args:
         variant: ``OUTPUT_ROOT/vccN`` folder.
-        grid: ``native`` or ``lin-low-resolution``.
+        grid: ``native``, ``lin-low-resolution`` or ``synthetic-mb2``.
         acceleration: Retrospective PE acceleration.
         completed: Whether a solution is written after the case report.
         seed: Seed of the synthetic image.
+        multiband: Measured SMS factor of the source scan.
 
     Returns:
         The case folder.
     """
 
     case = plan_tse_retro_case(
-        grid, acceleration, multiband=2, ny=NY, fov_y_mm=FOV_Y_MM, lr_pe_resolution_mm=1.0
+        grid, acceleration, multiband=multiband, ny=NY, fov_y_mm=FOV_Y_MM, lr_pe_resolution_mm=1.0
     )
     case_dir = variant / "retro" / case.case_id
     (case_dir / "reports").mkdir(parents=True)
@@ -194,7 +203,7 @@ def _write_retro_case(
         "format_version": 1,
         "tool": "wave_retro_lr.tse",
         "case": case.to_json(),
-        "source": {"tse": INPUTS, "measured_multiband": 2, "measured_ry": 1, "wave": True},
+        "source": {"tse": INPUTS, "measured_multiband": multiband, "measured_ry": 1, "wave": True},
         "normal_calibration": {
             "virtual_coils": 20,
             "coil_basis_sha256": sha256_file(
@@ -207,30 +216,50 @@ def _write_retro_case(
             "full_grid_line_count": case.target_ny,
             "mask_sha256": "cc",
         },
-        "inter_band_phase": {"bands": 2, "shift_fraction_of_aliased_fov": 0.0},
+        "inter_band_phase": (
+            {"bands": 2, "shift_fraction_of_aliased_fov": 0.5}
+            if case.multiband == 2
+            else {"bands": 1, "summary": "single band: no inter-band phase"}
+        ),
         "geometry": {"matrix": list(shape), "voxel_mm": voxel_mm},
     }
+    if case.synthetic:
+        report["synthetic_mb2"] = {
+            "pairing": "physical slice p with p + N/2, as the prospective MB2 generators",
+            "physical_pairs_0based": [[0, 2], [1, 3]],
+            "source_single_band_groups_0based": [[3, 1], [2, 0]],
+            "band_separation_mm_min_max": [6.0, 6.0],
+            "caipi_shift_fraction_of_fov": round(1 / (2 * acceleration), 6),
+            "caipi_convention": "test",
+            "caipi_phase_sha256": "dd",
+            "wave_axes": "y",
+            "noise": "test",
+        }
     (case_dir / "reports" / RETRO_CASE_REPORT).write_text(json.dumps(report), encoding="utf-8")
     if completed:
         _write_solution(case_dir, TAG, shape, voxel_mm, affine, espirit_crop=0.8, seed=seed)
     return case_dir
 
 
-def _write_complete_source(root: Path) -> Path:
-    """Write a normal folder, the default batch and the optional low-resolution case.
+def _write_complete_source(root: Path, multiband: int = 2) -> Path:
+    """Write a normal folder, the default batch and an optional low-resolution case.
 
     Args:
         root: Reconstruction root to create.
+        multiband: Measured SMS factor; it selects the default batch (MB2:
+            native R 3 and 5 plus low-resolution R 3; MB1: native and
+            synthetic MB2 R 2-4 plus low-resolution R 2).
 
     Returns:
         The ``vcc20`` folder.
     """
 
     variant = root / "vcc20"
-    _write_normal(variant)
-    cases = (*TSE_RETRO_CASE_SPECS, (LOW_RESOLUTION_GRID, 2))
+    _write_normal(variant, multiband=multiband)
+    low_resolution = (LOW_RESOLUTION_GRID, 3 if multiband == 2 else 2)
+    cases = (*default_retro_case_specs(multiband), low_resolution)
     for seed, (grid, acceleration) in enumerate(cases, start=2):
-        _write_retro_case(variant, grid, acceleration, seed=seed)
+        _write_retro_case(variant, grid, acceleration, seed=seed, multiband=multiband)
     return variant
 
 
@@ -255,7 +284,7 @@ class TseNiftiCollectionTests(unittest.TestCase):
             collection_suffix("__")
 
     def test_complete_collection_copies_every_case_without_masking(self) -> None:
-        """Collect the normal and four retrospective cases byte for byte.
+        """Collect the normal MB2 scan and three retrospective cases byte for byte.
 
         Returns:
             None.
@@ -267,34 +296,37 @@ class TseNiftiCollectionTests(unittest.TestCase):
             manifest = build_tse_nifti_collection(root, require_retro=True)
             collection = root / "nifti_collection"
             self.assertEqual(manifest["builder"], COLLECTION_BUILDER)
-            self.assertEqual(manifest["case_branch_count"], 5)
-            self.assertEqual(manifest["nifti_count"], 10)
+            self.assertEqual(manifest["case_branch_count"], 4)
+            self.assertEqual(manifest["nifti_count"], 8)
             self.assertEqual(manifest["synchronization"]["mode"], "initial_build")
             self.assertFalse(manifest["scientific_scope"]["masking_applied"])
             self.assertEqual(
                 sorted(case["geometry_id"] for case in manifest["cases"]),
-                ["lr_pe_1mm_mb2xr2", "native_mb2xr1", "native_mb2xr2", "native_mb2xr3", "native_mb2xr4"],
+                ["lr_pe_1mm_mb2xr3", "native_mb2xr1", "native_mb2xr3", "native_mb2xr5"],
             )
             branch = collection / "vcc20" / "original_nifti" / TAG
             normal = branch / "normal" / "sub-native_mb2xr1_acq-wave_part-mag_WaveTSELambda0Crop0p8.nii.gz"
             low = (
-                branch / "retro" / "lr_pe_1mm_mb2xr2"
-                / "sub-lr_pe_1mm_mb2xr2_acq-wave_part-phase_WaveTSELambda0Crop0p8.nii.gz"
+                branch / "retro" / "lr_pe_1mm_mb2xr3"
+                / "sub-lr_pe_1mm_mb2xr3_acq-wave_part-phase_WaveTSELambda0Crop0p8.nii.gz"
             )
             self.assertEqual(
                 sha256_file(normal), sha256_file(variant / "normal" / "nifti" / f"{TAG}_magnitude.nii.gz")
             )
             self.assertEqual(
                 sha256_file(low),
-                sha256_file(variant / "retro" / "lr_pe_1mm_mb2xr2" / "nifti" / f"{TAG}_phase.nii.gz"),
+                sha256_file(variant / "retro" / "lr_pe_1mm_mb2xr3" / "nifti" / f"{TAG}_phase.nii.gz"),
             )
             self.assertEqual(nib.load(str(low)).shape, (NX, NY // 2, NSLICES))
             sidecar = json.loads(low.with_name(low.name.replace(".nii.gz", ".json")).read_text())
-            self.assertEqual(sidecar["geometry_id"], "lr_pe_1mm_mb2xr2")
+            self.assertEqual(sidecar["geometry_id"], "lr_pe_1mm_mb2xr3")
             self.assertEqual(sidecar["image_part"], "phase")
             self.assertEqual(sidecar["units"], "rad")
             self.assertEqual(sidecar["multiband"], 2)
-            self.assertEqual(sidecar["pe_acceleration"], 2)
+            self.assertEqual(sidecar["measured_multiband"], 2)
+            self.assertFalse(sidecar["synthetic_multiband"])
+            self.assertNotIn("synthetic_mb2", sidecar)
+            self.assertEqual(sidecar["pe_acceleration"], 3)
             self.assertEqual(sidecar["measured_pe_acceleration"], 1)
             self.assertTrue(sidecar["retrospective"])
             self.assertEqual(sidecar["voxel_size_mm"], [0.5, 1.0, 3.0])
@@ -315,7 +347,7 @@ class TseNiftiCollectionTests(unittest.TestCase):
                 if path.is_file()
             }
             self.assertEqual(files, {"manifest.json", *manifest["owned_files"]})
-            self.assertEqual(len(files), 1 + 1 + 20)
+            self.assertEqual(len(files), 1 + 1 + 16)
             self.assertTrue((collection / "vcc20" / "manifest.json").is_file())
             self.assertFalse(any("mask" in name for name in files))
             self.assertFalse(list(root.glob(".nifti_collection-*")))
@@ -341,7 +373,7 @@ class TseNiftiCollectionTests(unittest.TestCase):
                 check=False,
             )
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            self.assertIn("10 NIfTIs; no masking", result.stdout)
+            self.assertIn("8 NIfTIs; no masking", result.stdout)
             self.assertTrue((root / "nifti_collection" / "manifest.json").is_file())
 
     def test_require_retro_names_the_missing_cases(self) -> None:
@@ -355,23 +387,65 @@ class TseNiftiCollectionTests(unittest.TestCase):
             root = Path(folder) / "reconstruction"
             variant = root / "vcc20"
             _write_normal(variant)
-            _write_retro_case(variant, NATIVE_GRID, 2)
-            started = _write_retro_case(variant, NATIVE_GRID, 3, completed=False)
+            _write_retro_case(variant, NATIVE_GRID, 3)
+            started = _write_retro_case(variant, NATIVE_GRID, 5, completed=False)
             with self.assertRaisesRegex(FileNotFoundError, "no completed"):
                 build_tse_nifti_collection(root, require_retro=True)
             shutil.rmtree(started)
-            with self.assertRaisesRegex(FileNotFoundError, "native R3"):
+            with self.assertRaisesRegex(FileNotFoundError, "native R5"):
                 build_tse_nifti_collection(root, require_retro=True)
             self.assertFalse((root / "nifti_collection").exists())
-            _write_retro_case(variant, NATIVE_GRID, 3, completed=False)
+            _write_retro_case(variant, NATIVE_GRID, 5, completed=False)
             manifest = build_tse_nifti_collection(root)
             self.assertEqual(manifest["case_branch_count"], 2)
-            # The default batch is native R 2, 3 and 4: no low-resolution case is required.
+            # The MB2 default batch is native R 3 and 5: no low-resolution case is required.
             shutil.rmtree(variant / "retro")
-            for acceleration in (2, 3, 4):
+            for acceleration in (3, 5):
                 _write_retro_case(variant, NATIVE_GRID, acceleration, seed=acceleration)
             required = build_tse_nifti_collection(root, require_retro=True)
-            self.assertEqual(required["case_branch_count"], 4)
+            self.assertEqual(required["case_branch_count"], 3)
+
+    def test_single_band_collection_holds_synthetic_mb2_cases(self) -> None:
+        """Collect an MB1 scan with native and synthetic MB2 cases.
+
+        Returns:
+            None.
+        """
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / "reconstruction"
+            _write_complete_source(root, multiband=1)
+            manifest = build_tse_nifti_collection(root, require_retro=True)
+            self.assertEqual(manifest["case_branch_count"], 8)
+            self.assertEqual(manifest["nifti_count"], 16)
+            self.assertEqual(
+                sorted(case["geometry_id"] for case in manifest["cases"]),
+                [
+                    "lr_pe_1mm_mb1xr2", "native_mb1xr1", "native_mb1xr2", "native_mb1xr3",
+                    "native_mb1xr4", "synthetic_mb2xr2", "synthetic_mb2xr3", "synthetic_mb2xr4",
+                ],
+            )
+            records = {case["geometry_id"]: case for case in manifest["cases"]}
+            self.assertEqual(records["synthetic_mb2xr3"]["multiband"], 2)
+            self.assertTrue(records["synthetic_mb2xr3"]["synthetic_multiband"])
+            self.assertEqual(records["native_mb1xr3"]["multiband"], 1)
+            self.assertFalse(records["native_mb1xr3"]["synthetic_multiband"])
+            leaf = root / "nifti_collection" / "vcc20" / "original_nifti" / TAG / "retro" / "synthetic_mb2xr3"
+            sidecar = json.loads(
+                (leaf / "sub-synthetic_mb2xr3_acq-wave_part-mag_WaveTSELambda0Crop0p8.json").read_text()
+            )
+            self.assertEqual((sidecar["multiband"], sidecar["measured_multiband"]), (2, 1))
+            self.assertTrue(sidecar["synthetic_multiband"])
+            self.assertEqual(sidecar["pe_acceleration"], 3)
+            self.assertEqual(sidecar["retrospective_case"]["grid"], SYNTHETIC_MB2_GRID)
+            self.assertAlmostEqual(sidecar["synthetic_mb2"]["caipi_shift_fraction_of_fov"], 1 / 6, places=6)
+            self.assertNotIn("source_single_band_groups_0based", sidecar["synthetic_mb2"])
+            self.assertFalse(sidecar["wave_z"])
+            # The MB1 default batch requires the synthetic cases too.
+            shutil.rmtree(root / "vcc20" / "retro" / "synthetic_mb2xr4")
+            shutil.rmtree(root / "nifti_collection")
+            with self.assertRaisesRegex(FileNotFoundError, "synthetic-mb2 R4"):
+                build_tse_nifti_collection(root, require_retro=True)
 
     def test_refresh_adds_new_branches_and_keeps_collected_groups(self) -> None:
         """Synchronize atomically and refuse to drop a collected group.
@@ -384,7 +458,7 @@ class TseNiftiCollectionTests(unittest.TestCase):
             root = Path(folder) / "reconstruction"
             variant = root / "vcc20"
             _write_normal(variant)
-            case_dir = _write_retro_case(variant, NATIVE_GRID, 2)
+            case_dir = _write_retro_case(variant, NATIVE_GRID, 3)
             first = build_tse_nifti_collection(root)
             self.assertEqual(first["nifti_count"], 4)
             _write_solution(
@@ -439,7 +513,7 @@ class TseNiftiCollectionTests(unittest.TestCase):
             variant = root / "vcc20"
             _write_normal(variant)
             build_tse_nifti_collection(root)
-            _write_retro_case(variant, NATIVE_GRID, 2)
+            _write_retro_case(variant, NATIVE_GRID, 3)
             with mock.patch(
                 "wave_retro_lr.tse_nifti_collection.shutil.rmtree", side_effect=OSError("busy")
             ):
@@ -503,7 +577,7 @@ class TseNiftiCollectionTests(unittest.TestCase):
 
             # A retrospective case of another measured scan.
             root = temporary / "other_inputs"
-            case_dir = _write_retro_case_after_normal(root, LOW_RESOLUTION_GRID, 2)
+            case_dir = _write_retro_case_after_normal(root, LOW_RESOLUTION_GRID, 3)
             report_path = case_dir / "reports" / RETRO_CASE_REPORT
             report = json.loads(report_path.read_text())
             report["source"]["tse"] = dict(INPUTS, seq={"path": "other.seq"})
@@ -513,11 +587,31 @@ class TseNiftiCollectionTests(unittest.TestCase):
 
             # A low-resolution export that is not registered to the normal one.
             root = temporary / "unregistered"
-            case_dir = _write_retro_case_after_normal(root, LOW_RESOLUTION_GRID, 2)
+            case_dir = _write_retro_case_after_normal(root, LOW_RESOLUTION_GRID, 3)
             shifted = _native_affine()
             shifted[:3, 1] *= 2
             _rewrite_solution_affine(case_dir, shifted)
             with self.assertRaisesRegex(ValueError, "not registered"):
+                build_tse_nifti_collection(root)
+
+            # A synthetic MB2 case beside an MB2 scan, and one that hides its multiband factor.
+            root = temporary / "synthetic_beside_mb2"
+            _write_normal(root / "vcc20")
+            case_dir = _write_retro_case(root / "vcc20", SYNTHETIC_MB2_GRID, 3, multiband=1)
+            report_path = case_dir / "reports" / RETRO_CASE_REPORT
+            report = json.loads(report_path.read_text())
+            report["source"]["measured_multiband"] = 2
+            report_path.write_text(json.dumps(report), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "multiband factor"):
+                build_tse_nifti_collection(root)
+            root = temporary / "synthetic_claims_mb1"
+            _write_normal(root / "vcc20", multiband=1)
+            case_dir = _write_retro_case(root / "vcc20", SYNTHETIC_MB2_GRID, 2, multiband=1)
+            report_path = case_dir / "reports" / RETRO_CASE_REPORT
+            report = json.loads(report_path.read_text())
+            report["case"]["multiband"] = 1
+            report_path.write_text(json.dumps(report), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "multiband factor"):
                 build_tse_nifti_collection(root)
 
             # A complex volume that changed after its completion record.

@@ -2,9 +2,15 @@
 set -euo pipefail
 
 # Reconstruct retrospective Wave-TSE cases from one measured scan that is fully
-# sampled along PE (Ry 1): native-grid R2, R3 and R4. The PE-low-resolution case
-# is disabled in the default batch (see CASES below) and runs only on request
-# (--case lin-low-resolution:R).
+# sampled along PE (Ry 1). The default batch follows the measured multiband
+# factor:
+#   MB2 source: native MB2xR3 and MB2xR5. The FOV/2 CAIPI shift of the scan
+#               keeps half the aliased FOV only for odd R (FOV/6, FOV/10);
+#               other R are rejected.
+#   MB1 source: native MB1xR2, R3, R4 and synthetic MB2xR2, R3, R4 (slices p
+#               and p + N/2 added with CAIPI shifts FOV/4, FOV/6, FOV/8).
+# The PE-low-resolution case is not part of either batch and runs only on
+# request (--case lin-low-resolution:R).
 
 usage() {
     echo "Usage: $0 TWIX.dat OUTPUT_ROOT SEQUENCE.seq [--virtual-coils N] [--espirit-crop C] [-g]"
@@ -12,10 +18,12 @@ usage() {
     echo "       [--tse-peorder PEORDER.mat] [--csm-device INDEX | --csm-workers N] [--threads N]"
     echo "       [--max-iterations N] [--tolerance VALUE] [--min-free-gib GIB]"
     echo "       [--psf-fit-range START STOP] [--psf-low-amplitude-c-fallback]"
-    echo "Defaults: --virtual-coils 20, --espirit-crop 0.8, CPU, and the cases native:2 native:3"
-    echo "native:4. A PE-low-resolution case is not part of the default batch; request it with"
-    echo "--case lin-low-resolution:R (--lr-pe-resolution-mm, default 1). Repeat the calibration"
-    echo "and solver options of the normal reconstruction of the same OUTPUT_ROOT."
+    echo "Defaults: --virtual-coils 20, --espirit-crop 0.8, CPU, and the cases of the measured"
+    echo "multiband factor: MB2 native:3 native:5; MB1 native:2 native:3 native:4 synthetic-mb2:2"
+    echo "synthetic-mb2:3 synthetic-mb2:4. GRID is native, synthetic-mb2 (MB1 sources only) or"
+    echo "lin-low-resolution (--lr-pe-resolution-mm, default 1); MB2 sources accept R 3 and 5 only."
+    echo "Every case is checked before the first one runs. Repeat the calibration and solver"
+    echo "options of the normal reconstruction of the same OUTPUT_ROOT."
 }
 if [[ "${1:-}" == -h || "${1:-}" == --help ]]; then usage; exit 0; fi
 [[ $# -ge 3 ]] || { usage >&2; exit 2; }
@@ -47,19 +55,25 @@ while (($#)); do
     esac
 done
 [[ "$VIRTUAL_COILS" =~ ^[1-9][0-9]*$ ]] || { echo "Error: --virtual-coils must be a positive integer." >&2; exit 2; }
-if ((${#CASES[@]} == 0)); then
-    CASES=(native:2 native:3 native:4)
-    # The PE-low-resolution R2 case is disabled in the default batch; uncomment to restore it.
-    # CASES+=(lin-low-resolution:2)
-fi
-for case_spec in "${CASES[@]}"; do
-    [[ "$case_spec" =~ ^(native|lin-low-resolution):([2-9]|[1-9][0-9]+)$ ]] || { echo "Error: --case must be native:R or lin-low-resolution:R with R of at least 2; got $case_spec" >&2; exit 2; }
+for case_spec in ${CASES[@]+"${CASES[@]}"}; do
+    [[ "$case_spec" =~ ^(native|synthetic-mb2|lin-low-resolution):([2-9]|[1-9][0-9]+)$ ]] || { echo "Error: --case must be native:R, synthetic-mb2:R or lin-low-resolution:R with R of at least 2; got $case_spec" >&2; exit 2; }
 done
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 WAVE_TSE_RECON="$SCRIPT_DIR/../../../external/wave-tse/recon/recon_wave_tse_from_twix_nifti.py"
 STANDARD_ROOT="$OUTPUT_ROOT/vcc$VIRTUAL_COILS"; NORMAL_ROOT="$STANDARD_ROOT/normal"; RETRO_ROOT="$STANDARD_ROOT/retro"
 command -v python >/dev/null || { echo "Error: python is not on PATH." >&2; exit 2; }
 [[ -f "$WAVE_TSE_RECON" ]] || { echo "Error: pinned wave-tse is missing; run 'git submodule update --init external/wave-tse' in the repository root." >&2; exit 2; }
+
+# Input check and case selection: the pinned audit runs into a temporary
+# folder first (or an earlier passed audit of the same files is reused). The
+# cases, by default those of the measured multiband factor, are all checked
+# against the measured encoding before anything is written to OUTPUT_ROOT.
+CHECK_ARGS=("$TWIX_FILE" "$SEQUENCE_FILE" --output-root "$OUTPUT_ROOT" --virtual-coils "$VIRTUAL_COILS" --retro --lr-pe-resolution-mm "$LR_PE_RESOLUTION_MM")
+[[ -n "$TSE_PEORDER" ]] && CHECK_ARGS+=(--tse-peorder "$TSE_PEORDER")
+for case_spec in ${CASES[@]+"${CASES[@]}"}; do CHECK_ARGS+=(--case "$case_spec"); done
+CASE_LIST="$(python "$SCRIPT_DIR/tse_input_check.py" "${CHECK_ARGS[@]}")"
+[[ -n "$CASE_LIST" ]] || { echo "Error: the input check resolved no retrospective case." >&2; exit 2; }
+mapfile -t CASES <<< "$CASE_LIST"
 
 # Normal audit and calibration (coil basis, coil maps, Wave PSF) with the
 # pinned command line. Existing products of the same inputs and settings are

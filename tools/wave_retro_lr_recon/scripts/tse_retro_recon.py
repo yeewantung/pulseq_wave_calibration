@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Prepare and reconstruct one retrospective Wave-TSE case from a measured Ry 1 scan."""
+"""Prepare and reconstruct one retrospective Wave-TSE case from a measured Ry 1 scan.
+
+An MB2 scan supports native or low-resolution R 3 and R 5; an MB1 scan
+supports native or low-resolution R of at least 2 and synthetic MB2 cases.
+"""
 
 from __future__ import annotations
 
@@ -41,10 +45,14 @@ def _parser() -> argparse.ArgumentParser:
         "--grid",
         choices=TSE_GRIDS,
         required=True,
-        help="PE grid of the case: the measured one, or the centered low-resolution crop.",
+        help="Case kind: the measured PE grid (native), the centered low-resolution crop, or "
+        "synthetic MB2 data formed from the slices of an MB1 scan (CAIPI shift FOV/(2R)).",
     )
     parser.add_argument(
-        "--acceleration", type=int, required=True, help="Retrospective PE acceleration on that grid."
+        "--acceleration",
+        type=int,
+        required=True,
+        help="Retrospective PE acceleration on that grid (MB2 sources: 3 or 5).",
     )
     parser.add_argument(
         "--virtual-coils",

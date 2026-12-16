@@ -1,28 +1,36 @@
-"""Measured Wave-TSE retrospective undersampling and PE-low-resolution cases.
+"""Measured Wave-TSE retrospective undersampling, synthetic MB2 and PE-low-resolution cases.
 
-The normal reconstruction of a Wave-TSE scan is the command line of the pinned
-``external/wave-tse`` submodule, run unchanged into ``OUTPUT_ROOT/vccN/normal``.
-This module derives retrospective cases from the same measured scan, which
-must be fully sampled along PE (Ry 1):
+The normal reconstruction of a Wave-TSE scan, single band (MB1) or MB2, is the
+command line of the pinned ``external/wave-tse`` submodule, run unchanged into
+``OUTPUT_ROOT/vccN/normal`` after :func:`check_tse_inputs` has confirmed that
+the TWIX file, the sequence and its sidecar belong together. This module
+derives retrospective cases from the same measured scan, which must be fully
+sampled along PE (Ry 1):
 
 * a native-grid case keeps one regular lattice of the measured PE lines
-  (acceleration R at the measured resolution); and
+  (acceleration R at the measured resolution);
+* a synthetic MB2 case (single-band source only) adds the measured k-space of
+  the two slices of each MB2 slice pair, each multiplied by the blipped-CAIPI
+  phase of a prospective MB2 x R scan (shift FOV/(2R)), on the same lattice;
+  and
 * the PE-low-resolution case keeps the centered PE lines of a coarser PE grid
   at unchanged FOV and then the same kind of lattice.
 
 Every case is solved by the group solver of the pinned implementation
 (lambda-0 CG-SENSE through the Wave operator). Only its group data loader is
 replaced for the duration of the solve: the replacement reads the retained
-measured lines and places them on the case grid. Noise whitening, coil
-compression, the Wave PSF coefficients and the slice mapping are those of the
-normal calibration. The Wave PSF is evaluated directly on the case PE grid,
-and the low-resolution coil maps are estimated from the same 3D ACS on that
-grid by the pinned ESPIRiT implementation.
+measured lines and places them on the case grid (for a synthetic case: forms
+the CAIPI-weighted sum of the two slices). Noise whitening, coil compression,
+the coil maps, the Wave PSF coefficients and the slice mapping are those of
+the normal calibration. The Wave PSF is evaluated directly on the case PE
+grid, and the low-resolution coil maps are estimated from the same 3D ACS on
+that grid by the pinned ESPIRiT implementation.
 
-The retained lines keep the slice phases of the measured scan. A blipped-CAIPI
-pattern designed for Ry 1 is therefore not the pattern of a prospective scan
-at the retrospective acceleration; each case records the inter-band phase step
-that its retained lines actually carry.
+The retained lines of a measured MB2 scan keep its slice phases. A FOV/2 shift
+of an MB2 x R1 scan keeps, on every R-th line, the step ``R * pi``: half the
+aliased FOV, the prospective pattern, for odd R and no shift for even R. MB2
+sources are therefore limited to R 3 and R 5 (shifts FOV/6 and FOV/10), and
+each case records the inter-band phase step that its lines actually carry.
 """
 
 from __future__ import annotations
@@ -33,7 +41,9 @@ import importlib
 import json
 import math
 import shutil
+import subprocess
 import sys
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
@@ -59,16 +69,32 @@ TSE_DEFAULT_MIN_FREE_GIB = 10.0
 
 NATIVE_GRID = "native"
 LOW_RESOLUTION_GRID = "lin-low-resolution"
-TSE_GRIDS = (NATIVE_GRID, LOW_RESOLUTION_GRID)
-# Default retrospective batch: native-grid R 2, 3 and 4. The PE-low-resolution
-# R 2 case is disabled (commented out below); it still runs on request
+SYNTHETIC_MB2_GRID = "synthetic-mb2"
+TSE_GRIDS = (NATIVE_GRID, LOW_RESOLUTION_GRID, SYNTHETIC_MB2_GRID)
+SYNTHETIC_MULTIBAND = 2
+# Accelerations of an MB2 Ry 1 source: with its FOV/2 shift, only odd R keep
+# the shift of half the aliased FOV (R 3: FOV/6, R 5: FOV/10).
+MB2_RETRO_ACCELERATIONS = (3, 5)
+# Tolerance of the retained inter-band phase step of an MB2 case around pi,
+# as a fraction of the aliased FOV.
+MB2_HALF_FOV_SHIFT_TOLERANCE = 0.01
+# Default retrospective batches by the multiband factor of the measured Ry 1
+# scan. The PE-low-resolution case is not part of them; it runs on request
 # (--case lin-low-resolution:R) and is collected when present.
-TSE_RETRO_CASE_SPECS = (
-    (NATIVE_GRID, 2),
-    (NATIVE_GRID, 3),
-    (NATIVE_GRID, 4),
-    # (LOW_RESOLUTION_GRID, 2),
-)
+TSE_RETRO_DEFAULT_CASES = {
+    1: (
+        (NATIVE_GRID, 2),
+        (NATIVE_GRID, 3),
+        (NATIVE_GRID, 4),
+        (SYNTHETIC_MB2_GRID, 2),
+        (SYNTHETIC_MB2_GRID, 3),
+        (SYNTHETIC_MB2_GRID, 4),
+    ),
+    2: (
+        (NATIVE_GRID, 3),
+        (NATIVE_GRID, 5),
+    ),
+}
 RETRO_CASE_REPORT = "retro_case.json"
 # Decimals of derived floating-point values in the exactly compared case report.
 REPORT_DECIMALS = 6
@@ -82,8 +108,9 @@ class TseRetroCase:
 
     Attributes:
         case_id: Directory name of the case below ``vccN/retro``.
-        grid: ``native`` or ``lin-low-resolution``.
-        multiband: SMS factor of the measured scan.
+        grid: ``native``, ``lin-low-resolution`` or ``synthetic-mb2``.
+        multiband: SMS factor of the case: that of the measured scan, or 2
+            for a synthetic MB2 case.
         acceleration: Retrospective PE acceleration on the case grid.
         source_ny: Measured PE matrix size.
         target_ny: PE matrix size of the case grid.
@@ -91,7 +118,8 @@ class TseRetroCase:
         residue: Lattice residue of the retained lines on the case grid.
         fov_y_mm: Phase-encoding FOV, unchanged by the case [mm].
         requested_pe_resolution_mm: Requested low-resolution PE spacing [mm];
-            ``None`` for a native-grid case.
+            ``None`` on the native grid.
+        source_multiband: SMS factor of the measured scan.
     """
 
     case_id: str
@@ -104,6 +132,13 @@ class TseRetroCase:
     residue: int
     fov_y_mm: float
     requested_pe_resolution_mm: float | None
+    source_multiband: int
+
+    @property
+    def synthetic(self) -> bool:
+        """Return whether the case forms synthetic MB2 data from single-band slices."""
+
+        return self.grid == SYNTHETIC_MB2_GRID
 
     @property
     def crop_stop(self) -> int:
@@ -133,10 +168,13 @@ class TseRetroCase:
         """Return the JSON-native definition of the case.
 
         Returns:
-            Case identity, grid, lattice and achieved PE resolution.
+            Case identity, grid, lattice and achieved PE resolution; a
+            synthetic MB2 case adds ``source_multiband`` and its CAIPI shift
+            as a fraction of the full FOV. Measured-multiband cases keep the
+            keys of earlier versions, so their saved reports stay valid.
         """
 
-        return {
+        definition = {
             "case_id": self.case_id,
             "grid": self.grid,
             "multiband": self.multiband,
@@ -149,6 +187,10 @@ class TseRetroCase:
             "requested_pe_resolution_mm": self.requested_pe_resolution_mm,
             "achieved_pe_resolution_mm": self.pe_resolution_mm,
         }
+        if self.synthetic:
+            definition["source_multiband"] = self.source_multiband
+            definition["caipi_shift_fraction_of_fov"] = round(1 / (2 * self.acceleration), REPORT_DECIMALS)
+        return definition
 
 
 def format_resolution_mm(value: float) -> str:
@@ -187,13 +229,14 @@ def retro_case_id(
     """Return the directory name of a retrospective case.
 
     Args:
-        grid: ``native`` or ``lin-low-resolution``.
-        multiband: SMS factor of the measured scan.
+        grid: ``native``, ``lin-low-resolution`` or ``synthetic-mb2``.
+        multiband: SMS factor of the case (2 for a synthetic MB2 case).
         acceleration: Retrospective PE acceleration.
         lr_pe_resolution_mm: Requested PE spacing of the low-resolution grid.
 
     Returns:
-        ``native_mb2xr3`` or, for the low-resolution grid, ``lr_pe_1mm_mb2xr2``.
+        ``native_mb2xr3``, ``synthetic_mb2xr3`` or, for the low-resolution
+        grid, ``lr_pe_1mm_mb2xr3``.
 
     Raises:
         ValueError: For an unknown grid.
@@ -201,6 +244,8 @@ def retro_case_id(
 
     if grid == NATIVE_GRID:
         return normal_geometry_id(multiband, acceleration)
+    if grid == SYNTHETIC_MB2_GRID:
+        return f"synthetic_mb{int(multiband)}xr{int(acceleration)}"
     if grid == LOW_RESOLUTION_GRID:
         return (
             f"lr_pe_{format_resolution_mm(lr_pe_resolution_mm)}mm_"
@@ -253,10 +298,12 @@ def plan_tse_retro_case(
 
     The case grid keeps the measured ky = 0 line at its centered-FFT index
     ``N // 2``, and the lattice residue ``(N // 2) mod R`` keeps that line
-    among the retained ones, as the prospective generators do.
+    among the retained ones, as the prospective generators do. A synthetic
+    MB2 case uses the native grid. The rules that depend on the measured
+    slice phases are checked by :func:`check_retro_case_source`.
 
     Args:
-        grid: ``native`` or ``lin-low-resolution``.
+        grid: ``native``, ``lin-low-resolution`` or ``synthetic-mb2``.
         acceleration: Retrospective PE acceleration, at least 2.
         multiband: SMS factor of the measured scan.
         ny: Measured PE matrix size.
@@ -267,8 +314,11 @@ def plan_tse_retro_case(
         Resolved case.
 
     Raises:
-        ValueError: For an unknown grid, an acceleration below 2 or a case
-            grid with fewer than two retained lines.
+        ValueError: For an unknown grid, an acceleration below 2, a source
+            multiband factor without retrospective support, an MB2 source
+            with an acceleration outside ``MB2_RETRO_ACCELERATIONS``, a
+            synthetic MB2 case of a multiband source or a case grid with
+            fewer than two retained lines.
     """
 
     factor = int(acceleration)
@@ -276,26 +326,45 @@ def plan_tse_retro_case(
         raise ValueError(f"Retrospective acceleration must be an integer of at least 2; got {acceleration}.")
     if int(multiband) < 1 or int(ny) < 1:
         raise ValueError("Multiband factor and PE matrix must be positive.")
-    case_id = retro_case_id(grid, multiband, factor, lr_pe_resolution_mm)
+    if grid not in TSE_GRIDS:
+        raise ValueError(f"Wave-TSE retrospective grid must be one of {TSE_GRIDS}; got {grid!r}.")
+    if int(multiband) not in TSE_RETRO_DEFAULT_CASES:
+        raise ValueError(
+            f"Retrospective Wave-TSE cases need an MB1 or MB2 source; this scan is MB{int(multiband)}."
+        )
+    synthetic = grid == SYNTHETIC_MB2_GRID
+    if synthetic and int(multiband) != 1:
+        raise ValueError(
+            "Synthetic MB2 cases are formed from single-band (MB1) slices; this scan is "
+            f"MB{int(multiband)}. Use --case native:R for its measured slice groups."
+        )
+    if int(multiband) == SYNTHETIC_MULTIBAND and factor not in MB2_RETRO_ACCELERATIONS:
+        raise ValueError(
+            f"An MB2 Ry 1 source supports only R {' and '.join(map(str, MB2_RETRO_ACCELERATIONS))}: "
+            f"its FOV/2 CAIPI shift keeps half the aliased FOV (FOV/6, FOV/10) only on every "
+            f"odd-numbered line; R {factor} would retain no shift. Requested case: {grid}:{factor}."
+        )
+    case_multiband = SYNTHETIC_MULTIBAND if synthetic else int(multiband)
+    case_id = retro_case_id(grid, case_multiband, factor, lr_pe_resolution_mm)
+    low_resolution = grid == LOW_RESOLUTION_GRID
     target_ny = (
-        int(ny)
-        if grid == NATIVE_GRID
-        else low_resolution_pe_matrix(int(ny), fov_y_mm, lr_pe_resolution_mm)
+        low_resolution_pe_matrix(int(ny), fov_y_mm, lr_pe_resolution_mm)
+        if low_resolution
+        else int(ny)
     )
     crop_start, _ = center_crop_bounds(int(ny), target_ny)
     case = TseRetroCase(
         case_id=case_id,
         grid=grid,
-        multiband=int(multiband),
+        multiband=case_multiband,
         acceleration=factor,
         source_ny=int(ny),
         target_ny=target_ny,
         crop_start=crop_start,
         residue=(target_ny // 2) % factor,
         fov_y_mm=float(fov_y_mm),
-        requested_pe_resolution_mm=(
-            None if grid == NATIVE_GRID else float(lr_pe_resolution_mm)
-        ),
+        requested_pe_resolution_mm=float(lr_pe_resolution_mm) if low_resolution else None,
+        source_multiband=int(multiband),
     )
     if case.target_lines.size < 2:
         raise ValueError(f"Case {case_id} retains fewer than two PE lines.")
@@ -399,6 +468,213 @@ def inter_band_phase_pattern(phase: np.ndarray, lines: Sequence[int]) -> dict[st
         "shift_fraction_of_aliased_fov": fraction,
         "summary": summary,
     }
+
+
+def default_retro_case_specs(multiband: int) -> tuple[tuple[str, int], ...]:
+    """Return the default retrospective batch of a measured Ry 1 scan.
+
+    Args:
+        multiband: SMS factor of the measured scan.
+
+    Returns:
+        ``(grid, R)`` pairs: native R 2, 3 and 4 plus synthetic MB2 R 2, 3
+        and 4 for an MB1 scan; native R 3 and 5 for an MB2 scan.
+
+    Raises:
+        ValueError: For another multiband factor.
+    """
+
+    try:
+        return TSE_RETRO_DEFAULT_CASES[int(multiband)]
+    except KeyError:
+        raise ValueError(
+            f"Retrospective Wave-TSE cases need an MB1 or MB2 source; this scan is MB{int(multiband)}."
+        ) from None
+
+
+def parse_retro_case_spec(text: str) -> tuple[str, int]:
+    """Parse one ``GRID:R`` case request of the command lines.
+
+    Args:
+        text: ``native:3``, ``synthetic-mb2:2`` or ``lin-low-resolution:3``.
+
+    Returns:
+        ``(grid, R)``.
+
+    Raises:
+        ValueError: For an unknown grid or an acceleration that is not an
+            integer of at least 2.
+    """
+
+    grid, separator, value = str(text).partition(":")
+    if not separator or grid not in TSE_GRIDS or not value.isdigit() or int(value) < 2:
+        raise ValueError(
+            f"A case must be GRID:R with GRID one of {', '.join(TSE_GRIDS)} and R an integer of "
+            f"at least 2; got {text!r}."
+        )
+    return grid, int(value)
+
+
+def caipi_band_phases(ny: int, acceleration: int) -> np.ndarray:
+    """Return the blipped-CAIPI slice phases of a prospective MB2 x R scan.
+
+    The bands are shifted against each other by ``FOV / (2 R)``: half the
+    aliased FOV of MB2 x R. On PE line ``k`` the inter-band phase is
+    ``phi = 2 pi q / (2 R)``, with ``q`` the line offset from ``ky = 0``
+    wrapped into ``(-R, R]``; band 0 carries ``exp(+i phi / 2)`` and band 1
+    ``exp(-i phi / 2)``, the convention of the prospective encoding tables of
+    the pinned audit. The integer wrap keeps the pattern exactly periodic in
+    ``2 R`` lines.
+
+    Args:
+        ny: PE matrix size; ``ky = 0`` is the centered-FFT index ``ny // 2``.
+        acceleration: PE acceleration R of the MB2 scan.
+
+    Returns:
+        complex64 (band, Ny) phases of unit magnitude.
+    """
+
+    period = 2 * int(acceleration)
+    offset = np.mod(np.arange(int(ny), dtype=np.int64) - int(ny) // 2, period)
+    offset = np.where(offset > int(acceleration), offset - period, offset)
+    angle = 2 * np.pi * offset / period
+    return np.stack([np.exp(0.5j * angle), np.exp(-0.5j * angle)]).astype(np.complex64)
+
+
+def synthetic_mb2_pairs(nslices: int) -> np.ndarray:
+    """Return the physical slice pairs of a synthetic MB2 stack.
+
+    Slice ``p`` is paired with ``p + N / 2``, the pairing of the prospective
+    MB2 generators.
+
+    Args:
+        nslices: Number of physical slices of the single-band stack.
+
+    Returns:
+        int64 (N / 2, 2) physical slice indices.
+
+    Raises:
+        ValueError: For an odd or nonpositive slice count.
+    """
+
+    count = int(nslices)
+    if count < 2 or count % 2:
+        raise ValueError(f"Synthetic MB2 cases need an even number of slices; this stack has {count}.")
+    half = count // 2
+    first = np.arange(half, dtype=np.int64)
+    return np.stack([first, first + half], axis=1)
+
+
+def synthetic_mb2_encoding(encoding: Mapping[str, Any], case: TseRetroCase) -> dict[str, np.ndarray]:
+    """Derive the encoding tables of a synthetic MB2 case from a single-band scan.
+
+    The synthetic group data are ``sum_b caipi_b(ky) d_b(ky)`` over the two
+    measured single-band slices ``d_b`` of the pair; each ``d_b`` already
+    carries its measured slice phase ``m_b(ky)``. The encoding phase of band
+    ``b`` is therefore ``caipi_b(ky) m_b(ky)``.
+
+    Args:
+        encoding: Measured single-band encoding of the pinned audit: ``phase``
+            (group, 1, Ny), ``mask`` (group, Ny), ``mapping`` and ``pairs``
+            (group, 1).
+        case: Synthetic MB2 case.
+
+    Returns:
+        ``phase`` (pair, 2, Ny), ``mask`` (pair, Ny) on the case lattice,
+        ``pairs`` (pair, 2) physical slices, the measured ``mapping``,
+        ``source_groups`` (pair, 2) measured single-band groups of the two
+        bands and ``caipi_phase`` (2, Ny) of :func:`caipi_band_phases`.
+
+    Raises:
+        ValueError: If the source is not single band, not fully sampled, or
+            its groups do not hold every physical slice once.
+    """
+
+    phase = np.asarray(encoding["phase"])
+    mask = np.asarray(encoding["mask"])
+    pairs = np.asarray(encoding["pairs"])
+    if phase.ndim != 3 or phase.shape[1] != 1 or pairs.ndim != 2 or pairs.shape[1] != 1:
+        raise ValueError("Synthetic MB2 cases need the encoding tables of a single-band scan.")
+    if phase.shape[-1] != case.source_ny or mask.shape != (phase.shape[0], case.source_ny):
+        raise ValueError("Measured encoding tables do not have the PE size of the case.")
+    if not np.all(mask == 1):
+        raise ValueError(
+            "Retrospective Wave-TSE cases need a source that is fully sampled along PE in "
+            "every slice group (Ry 1, no missing ADCs)."
+        )
+    nslices = pairs.shape[0]
+    physical = pairs[:, 0].astype(np.int64)
+    if not np.array_equal(np.sort(physical), np.arange(nslices)):
+        raise ValueError("The single-band slice groups do not hold every physical slice once.")
+    group_of_slice = np.empty(nslices, np.int64)
+    group_of_slice[physical] = np.arange(nslices)
+    synthetic_pairs = synthetic_mb2_pairs(nslices)
+    source_groups = group_of_slice[synthetic_pairs]
+    caipi = caipi_band_phases(case.target_ny, case.acceleration)
+    case_mask = np.zeros((synthetic_pairs.shape[0], case.target_ny), mask.dtype)
+    case_mask[:, case.target_lines] = 1
+    return {
+        "phase": np.ascontiguousarray((phase[source_groups, 0, :] * caipi[None]).astype(phase.dtype)),
+        "mask": case_mask,
+        "mapping": np.array(encoding["mapping"], copy=True),
+        "pairs": synthetic_pairs.astype(pairs.dtype),
+        "source_groups": source_groups,
+        "caipi_phase": caipi,
+    }
+
+
+def case_encoding_tables(encoding: Mapping[str, Any], case: TseRetroCase) -> dict[str, np.ndarray]:
+    """Return the encoding tables of any retrospective case.
+
+    Args:
+        encoding: Measured encoding of the pinned audit.
+        case: Retrospective case.
+
+    Returns:
+        :func:`synthetic_mb2_encoding` for a synthetic MB2 case,
+        :func:`retro_encoding` otherwise.
+    """
+
+    if case.synthetic:
+        return synthetic_mb2_encoding(encoding, case)
+    return retro_encoding(encoding, case)
+
+
+def check_retro_case_source(case: TseRetroCase, case_encoding: Mapping[str, Any]) -> dict[str, Any]:
+    """Check that the retained lines of a case carry a prospective CAIPI pattern.
+
+    Retained lines of an MB2 source keep its slice phases. The case is
+    accepted only if the step between consecutive retained lines shifts the
+    bands by half the aliased FOV, as in a prospective MB2 x R scan; a
+    synthetic MB2 case has that pattern by construction and is checked the
+    same way.
+
+    Args:
+        case: Retrospective case.
+        case_encoding: Encoding tables of the case
+            (:func:`case_encoding_tables`).
+
+    Returns:
+        The :func:`inter_band_phase_pattern` of the case.
+
+    Raises:
+        ValueError: If a two-band case does not keep a regular shift of half
+            the aliased FOV: its median step and its largest deviation, as
+            fractions of a full turn, must lie within
+            ``MB2_HALF_FOV_SHIFT_TOLERANCE`` of one half and of zero.
+    """
+
+    pattern = inter_band_phase_pattern(case_encoding["phase"], case.target_lines)
+    if pattern["bands"] == SYNTHETIC_MULTIBAND:
+        fraction = float(pattern["shift_fraction_of_aliased_fov"])
+        spread = float(pattern["max_deviation_rad"]) / (2 * math.pi)
+        if abs(fraction - 0.5) > MB2_HALF_FOV_SHIFT_TOLERANCE or spread > MB2_HALF_FOV_SHIFT_TOLERANCE:
+            raise ValueError(
+                f"Case {case.case_id} keeps a CAIPI shift of {fraction:.3f} of the aliased FOV "
+                f"(largest deviation {spread:.3f}), not the regular half-FOV shift of a prospective "
+                "MB2 scan; this source does not support the case."
+            )
+    return pattern
 
 
 def low_resolution_calibration_meta(meta: Mapping[str, Any], case: TseRetroCase) -> dict[str, Any]:
@@ -739,6 +1015,303 @@ def load_tse_normal_context(
     )
 
 
+class TseInputError(ValueError):
+    """Raised when a TWIX file, its sequence and its sidecar do not belong together."""
+
+
+@dataclass
+class TseInputCheck:
+    """Audit of one measured Wave-TSE scan by the pinned implementation.
+
+    Attributes:
+        audit: Acquisition audit (``MB``, ``Ry``, Wave axes, matrix, ...).
+        encoding: Measured encoding tables (``phase``, ``mask``, ``mapping``,
+            ``pairs``).
+        meta: Appended-calibration metadata of the sidecar.
+        source: ``existing normal audit`` or ``temporary audit``.
+    """
+
+    audit: dict[str, Any]
+    encoding: dict[str, np.ndarray]
+    meta: dict[str, Any]
+    source: str
+
+    @property
+    def multiband(self) -> int:
+        """Return the SMS factor of the measured scan."""
+
+        return int(self.audit["MB"])
+
+    def summary(self) -> str:
+        """Return a one-line description of the audited scan.
+
+        Returns:
+            Multiband factor, PE acceleration, Wave axes, slice groups,
+            matrix and the reconstruction that the normal command line runs.
+        """
+
+        wave_y, wave_z = bool(self.audit["wave"]), bool(self.audit["wave"])
+        if "wave_y" in self.audit:
+            wave_y, wave_z = bool(self.audit["wave_y"]), bool(self.audit["wave_z"])
+        axes = "".join(axis for axis, used in (("y", wave_y), ("z", wave_z)) if used)
+        nx, ny, nslices = (int(value) for value in self.audit["matrix"])
+        groups = int(np.asarray(self.encoding["pairs"]).shape[0])
+        if self.multiband == 1:
+            solver = (
+                "single-band reconstruction (least-squares coil combination)"
+                if not axes and not self.audit.get("missing_final_adcs") and int(self.audit["Ry"]) == 1
+                else "single-band reconstruction (lambda-0 CG-SENSE)"
+            )
+        else:
+            solver = f"MB{self.multiband} reconstruction (lambda-0 CG-SENSE over the bands)"
+        return (
+            f"MB{self.multiband}, Ry {int(self.audit['Ry'])}, Wave {axes or 'off'}, "
+            f"{groups} slice groups of {nslices} slices, {nx} x {ny}: {solver}"
+        )
+
+
+def _pinned_error_lines(output: str, count: int = 12) -> str:
+    """Return the end of a failed pinned run, led by its error message.
+
+    Args:
+        output: Combined stdout and stderr of the pinned command line.
+        count: Number of trailing lines to keep.
+
+    Returns:
+        The last exception line, followed by the last ``count`` lines.
+    """
+
+    lines = [line for line in output.splitlines() if line.strip()]
+    errors = [line for line in lines if not line.startswith(" ") and "Error:" in line]
+    head = errors[-1] if errors else "the pinned audit failed without an exception line"
+    return head + "\n" + "\n".join(lines[-count:])
+
+
+def _pinned_option(extra_args: Sequence[str], name: str) -> str | None:
+    """Return the value of one long option among the pinned command-line options.
+
+    Args:
+        extra_args: Options passed through to the pinned command line.
+        name: Option name, for example ``--calibration-dir``.
+
+    Returns:
+        The option value given as ``name VALUE`` or ``name=VALUE``, or
+        ``None`` when the option is absent.
+    """
+
+    items = [str(item) for item in extra_args]
+    for index, item in enumerate(items):
+        if item == name and index + 1 < len(items):
+            return items[index + 1]
+        if item.startswith(name + "="):
+            return item[len(name) + 1 :]
+    return None
+
+
+def recorded_sequence_name(up: Any, twix: Path) -> str | None:
+    """Return the sequence file name that a TWIX header records.
+
+    Args:
+        up: Pinned wave-tse module (its ``open_twix`` reads the header).
+        twix: Measured TWIX file.
+
+    Returns:
+        File name of the Pulseq sequence recorded in the protocol
+        (``sWipMemBlock.tFree``), or ``None`` when it cannot be read.
+    """
+
+    try:
+        recorded = up.open_twix(Path(twix)).hdr["MeasYaps"][("sWipMemBlock", "tFree")]
+    except Exception:  # noqa: BLE001 - a hint only; the pinned error is reported anyway
+        return None
+    name = Path(str(recorded).strip('"').replace("\\", "/")).name
+    return name or None
+
+
+def check_tse_inputs(
+    twix: str | Path,
+    seq: str | Path,
+    *,
+    peorder: str | Path | None = None,
+    output_root: str | Path | None = None,
+    virtual_coils: int = TSE_DEFAULT_VIRTUAL_COILS,
+    extra_args: Sequence[str] = (),
+    work_dir: str | Path | None = None,
+) -> TseInputCheck:
+    """Audit a TWIX file against its sequence before anything is written to the output root.
+
+    The pinned command line writes its input manifest before it audits the
+    data, so a TWIX file run with the wrong sequence would leave a folder
+    that blocks the corrected run. This check therefore runs the pinned
+    ``--stage audit`` into a temporary folder: the recorded sequence name,
+    the sequence signature in the sidecar, the ADC count and the LIN and
+    slice labels must all match. When ``OUTPUT_ROOT/vccN/normal`` already
+    holds a passed audit of the same files, that audit is used instead.
+
+    Args:
+        twix: Measured Wave-TSE TWIX file, MB1 or MB2.
+        seq: Pulseq sequence that is expected to have produced it.
+        peorder: Optional ``*_PEorder.mat`` sidecar; found beside the
+            sequence otherwise.
+        output_root: Optional reconstruction root whose normal folder is
+            checked for earlier inputs.
+        virtual_coils: Virtual-coil count of the ``vccN`` tree.
+        extra_args: Further options of the pinned command line, checked by
+            its audit stage (for example the L1 options).
+        work_dir: Parent of the temporary audit folder; the system default
+            when ``None``.
+
+    Returns:
+        The audit, the measured encoding and the sidecar metadata.
+
+    Raises:
+        FileNotFoundError: If an input file is missing.
+        TseInputError: If the inputs do not belong together, or the normal
+            folder of ``output_root`` was made from other inputs or records
+            another calibration folder (the root was moved after its normal
+            run). Nothing is written below ``output_root`` in any case.
+    """
+
+    from scipy.io import loadmat
+
+    up = load_wave_tse_recon()
+    count = validate_virtual_coils(virtual_coils)
+    try:
+        inputs = up.resolve_inputs(
+            SimpleNamespace(
+                tse_twix=Path(twix).expanduser(),
+                tse_seq=Path(seq).expanduser(),
+                tse_peorder=None if peorder is None else Path(peorder).expanduser(),
+                calibration_twix=None,
+            )
+        )
+    except ValueError as error:
+        raise TseInputError(str(error)) from None
+    meta = up.load_appended_metadata(loadmat(inputs["tse"]["peorder"], simplify_cells=True))
+    described = json.loads(json.dumps(up.json_ready(up.describe_inputs(inputs["tse"]))))
+
+    def load_audit(folder: Path, source: str) -> TseInputCheck:
+        """Load the audit and encoding written by the pinned audit stage."""
+
+        audit = _load_json(folder / "reports" / "acquisition_audit.json")
+        with np.load(folder / "cache" / "encoding.npz", allow_pickle=False) as saved:
+            encoding = {key: saved[key] for key in saved.files}
+        return TseInputCheck(audit=audit, encoding=encoding, meta=meta, source=source)
+
+    if output_root is not None:
+        normal_dir = standard_variant_root(output_root, count) / "normal"
+        manifest_path = normal_dir / "reports" / "input_manifest.json"
+        if manifest_path.is_file():
+            manifest = _load_json(manifest_path)
+            if manifest.get("tse") != described:
+                raise TseInputError(
+                    f"{normal_dir} was made from other TWIX, sequence or sidecar files than the "
+                    "ones given; choose another OUTPUT_ROOT or repeat the original files."
+                )
+            # The pinned provenance records the resolved calibration folder, so
+            # a root that was moved or copied after its normal run fails there
+            # with "Existing provenance differs"; name the cause first.
+            option = _pinned_option(extra_args, "--calibration-dir")
+            calibration_dir = Path(option) if option is not None else normal_dir / "calibration"
+            recorded = manifest.get("calibration_dir")
+            if recorded is not None and recorded != str(calibration_dir.resolve()):
+                raise TseInputError(
+                    f"The reports in {normal_dir} record the calibration folder {recorded}, not "
+                    f"{calibration_dir.resolve()}: this root was moved or copied after its normal "
+                    "reconstruction. Move it back, or reconstruct into a new OUTPUT_ROOT."
+                )
+            if (normal_dir / "reports" / "acquisition_audit.json").is_file() and (
+                normal_dir / "cache" / "encoding.npz"
+            ).is_file():
+                return load_audit(normal_dir, "existing normal audit")
+
+    with tempfile.TemporaryDirectory(prefix="wave_tse_input_check_", dir=work_dir) as temporary:
+        folder = Path(temporary) / "normal"
+        command = [
+            sys.executable, str(wave_tse_recon_script()),
+            "--tse-twix", str(inputs["tse"]["twix"]),
+            "--tse-seq", str(inputs["tse"]["seq"]),
+            "--tse-peorder", str(inputs["tse"]["peorder"]),
+            "--output-dir", str(folder),
+            "--stage", "audit",
+            "--virtual-coils", str(count),
+            "--min-free-gib", "0",
+            *[str(item) for item in extra_args],
+        ]
+        result = subprocess.run(
+            command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, check=False
+        )
+        if result.returncode != 0:
+            # The pinned audit indexes the appended calibration before it
+            # compares sequence names; name the recorded sequence explicitly.
+            recorded = recorded_sequence_name(up, inputs["tse"]["twix"])
+            given = inputs["tse"]["seq"].name
+            hint = (
+                f"\nThe TWIX header records the sequence {recorded}, but {given} was given."
+                if recorded is not None and recorded != given
+                else ""
+            )
+            raise TseInputError(
+                "The pinned audit rejected these inputs: "
+                + _pinned_error_lines(result.stdout)
+                + hint
+                + "\nCheck that the sequence (and its PE-order sidecar) is the one that acquired "
+                "this TWIX file; nothing was written to the output root."
+            )
+        return load_audit(folder, "temporary audit")
+
+
+def resolve_retro_cases(
+    check: TseInputCheck,
+    specs: Sequence[tuple[str, int]] | None = None,
+    *,
+    lr_pe_resolution_mm: float = TSE_DEFAULT_LR_PE_RESOLUTION_MM,
+) -> list[tuple[TseRetroCase, dict[str, Any]]]:
+    """Resolve and check the retrospective cases of an audited scan.
+
+    Every case is planned and checked against the measured encoding before
+    any of them runs, so a batch with one unsupported case writes nothing.
+
+    Args:
+        check: Audit of the measured scan (:func:`check_tse_inputs`).
+        specs: Requested ``(grid, R)`` pairs; the default batch of the
+            measured multiband factor when ``None`` or empty.
+        lr_pe_resolution_mm: Requested PE spacing of the low-resolution grid.
+
+    Returns:
+        ``(case, inter_band_phase_pattern)`` per requested case, in order.
+
+    Raises:
+        ValueError: If the scan is not fully sampled along PE, a case is
+            requested twice, or the source does not support a case.
+    """
+
+    audit = check.audit
+    if int(audit.get("Ry", 0)) != 1 or audit.get("missing_final_adcs"):
+        raise ValueError(
+            f"Retrospective Wave-TSE cases need a fully sampled Ry 1 scan; this one has "
+            f"Ry {audit.get('Ry')} and {len(audit.get('missing_final_adcs') or [])} missing ADCs."
+        )
+    requested = list(specs) if specs else list(default_retro_case_specs(check.multiband))
+    resolved = []
+    seen = set()
+    for grid, acceleration in requested:
+        case = plan_tse_retro_case(
+            grid,
+            acceleration,
+            multiband=check.multiband,
+            ny=int(check.meta["Ny"]),
+            fov_y_mm=float(check.meta["fov"][1]) * 1e3,
+            lr_pe_resolution_mm=lr_pe_resolution_mm,
+        )
+        if case.case_id in seen:
+            raise ValueError(f"Case {grid}:{acceleration} ({case.case_id}) is requested twice.")
+        seen.add(case.case_id)
+        pattern = check_retro_case_source(case, case_encoding_tables(check.encoding, case))
+        resolved.append((case, pattern))
+    return resolved
+
+
 def verify_single_band_mapping(context: TseNormalContext) -> None:
     """Run the pinned slice-mapping check of single-band data.
 
@@ -824,20 +1397,119 @@ def make_retro_group_loader(up: Any, case: TseRetroCase) -> Any:
     return load_group_data
 
 
+def _retained_slice_lines(
+    up: Any, scan: Any, raw_sli: int, wanted: np.ndarray, basis: np.ndarray, crop_start: int, label: str
+) -> tuple[np.ndarray, np.ndarray]:
+    """Read the retained measured lines of one raw slice.
+
+    Args:
+        up: Pinned wave-tse module (its ``read_records`` reads the samples).
+        scan: Header-only TWIX measurement.
+        raw_sli: Raw ``Sli`` counter of the measured slice.
+        wanted: Retained lines as indices of the case grid.
+        basis: Coil-compression basis (coil, virtual coil).
+        crop_start: First measured LIN index of the case grid.
+        label: Name of the group in error messages.
+
+    Returns:
+        ``(values, lines)``: compressed samples (virtual coil, Nx_os, line)
+        and their case-grid PE indices.
+
+    Raises:
+        ValueError: If the measured lines do not cover the retained ones or
+            the data are empty or nonfinite.
+    """
+
+    stream = scan.image
+    indices = np.flatnonzero(np.asarray(stream.Sli, int) == int(raw_sli))
+    target = np.asarray(stream.Lin, int)[indices] - int(crop_start)
+    keep = np.isin(target, wanted)
+    if not np.array_equal(np.sort(target[keep]), wanted):
+        raise ValueError(f"Measured lines of {label} do not cover the case lattice.")
+    values = up.read_records(stream, indices[keep]) @ basis
+    if not np.isfinite(values).all() or not np.any(values):
+        raise ValueError(f"Empty or nonfinite measured {label}")
+    return values.transpose(2, 0, 1), target[keep]
+
+
+def make_synthetic_mb2_group_loader(up: Any, case: TseRetroCase) -> Any:
+    """Build the group data loader of a synthetic MB2 case.
+
+    The loader has the signature of the pinned ``load_group_data``. For each
+    band it reads the retained measured lines of the single-band slice,
+    compresses them with the shared basis and multiplies them by the CAIPI
+    phase of the band; the group data are the sum over both bands. The noise
+    of the two measured readouts adds: its variance is twice that of one
+    prospective MB2 readout.
+
+    Args:
+        up: Pinned wave-tse module (its ``read_records`` reads the samples).
+        case: Synthetic MB2 case.
+
+    Returns:
+        Callable ``(scan, group, basis, encoding, nx_os, ny) -> (data, raw_sli)``
+        with ``data`` complex64 (virtual coil, Nx_os, Ny), zero outside the
+        case lattice, and ``raw_sli`` the raw slice counter of band 0.
+    """
+
+    def load_group_data(
+        scan: Any, group: int, basis: np.ndarray, encoding: Mapping[str, Any], nx_os: int, ny: int
+    ) -> tuple[np.ndarray, int]:
+        """Return the synthetic MB2 data of one slice pair on the case grid.
+
+        Args:
+            scan: Header-only TWIX measurement.
+            group: Zero-based synthetic slice pair.
+            basis: Coil-compression basis (coil, virtual coil).
+            encoding: Case encoding tables of :func:`synthetic_mb2_encoding`.
+            nx_os: Oversampled readout size.
+            ny: PE matrix size of the case grid.
+
+        Returns:
+            ``(data, raw_sli)``.
+
+        Raises:
+            ValueError: If the case grid, the measured lines and the case
+                mask disagree, or the data are empty or nonfinite.
+        """
+
+        if int(ny) != case.target_ny:
+            raise ValueError(f"Case {case.case_id} was asked for a {ny}-line grid.")
+        mapping = np.asarray(encoding["mapping"])
+        caipi = np.asarray(encoding["caipi_phase"])
+        wanted = np.flatnonzero(np.asarray(encoding["mask"])[group] > 0)
+        data = np.zeros((basis.shape[1], int(nx_os), int(ny)), np.complex64)
+        raw_slices = []
+        for band, source_group in enumerate(np.asarray(encoding["source_groups"])[group]):
+            sli = int(np.flatnonzero(mapping == int(source_group))[0])
+            values, lines = _retained_slice_lines(
+                up, scan, sli, wanted, basis, case.crop_start,
+                f"group {group} band {band} (single-band group {int(source_group)})",
+            )
+            data[:, :, lines] += values * caipi[band, lines][None, None, :]
+            raw_slices.append(sli)
+        return data, raw_slices[0]
+
+    return load_group_data
+
+
 @contextlib.contextmanager
 def retro_group_loader(up: Any, case: TseRetroCase) -> Iterator[None]:
     """Replace the pinned group data loader while a retrospective case is solved.
 
     Args:
         up: Pinned wave-tse module.
-        case: Retrospective case.
+        case: Retrospective case; a synthetic MB2 case gets
+            :func:`make_synthetic_mb2_group_loader`, any other
+            :func:`make_retro_group_loader`.
 
     Yields:
         None; the pinned loader is restored afterwards, also on an error.
     """
 
     measured = up.load_group_data
-    up.load_group_data = make_retro_group_loader(up, case)
+    factory = make_synthetic_mb2_group_loader if case.synthetic else make_retro_group_loader
+    up.load_group_data = factory(up, case)
     try:
         yield
     finally:
@@ -900,6 +1572,55 @@ def low_resolution_stack_center(
     if not np.allclose(affine_for(shifted), expected, rtol=0, atol=1e-4):
         raise ValueError(f"The export geometry of {case.case_id} does not register to the native grid.")
     return shifted.tolist()
+
+
+def synthetic_mb2_summary(
+    meta: Mapping[str, Any],
+    case: TseRetroCase,
+    case_encoding: Mapping[str, Any],
+    audit: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Describe how a synthetic MB2 case was formed, for its case report.
+
+    Args:
+        meta: Appended-calibration metadata (``slicePositions`` [m]).
+        case: Synthetic MB2 case.
+        case_encoding: Tables of :func:`synthetic_mb2_encoding`.
+        audit: Acquisition audit of the measured single-band scan.
+
+    Returns:
+        JSON-native summary: slice pairs and their separation, source groups,
+        CAIPI shift and convention, Wave axes and the noise level relative to
+        a prospective MB2 readout.
+    """
+
+    pairs = np.asarray(case_encoding["pairs"])
+    positions_mm = np.asarray(meta["slicePositions"], float) * 1e3
+    separation = np.abs(positions_mm[pairs[:, 1]] - positions_mm[pairs[:, 0]])
+    wave_y, wave_z = (bool(audit["wave"]), bool(audit["wave"]))
+    if "wave_y" in audit:
+        wave_y, wave_z = bool(audit["wave_y"]), bool(audit["wave_z"])
+    axes = "".join(axis for axis, used in (("y", wave_y), ("z", wave_z)) if used) or "none"
+    return {
+        "pairing": "physical slice p with p + N/2, as the prospective MB2 generators",
+        "physical_pairs_0based": pairs.tolist(),
+        "source_single_band_groups_0based": np.asarray(case_encoding["source_groups"]).tolist(),
+        "band_separation_mm_min_max": [
+            round(float(separation.min()), REPORT_DECIMALS),
+            round(float(separation.max()), REPORT_DECIMALS),
+        ],
+        "caipi_shift_fraction_of_fov": round(1 / (2 * case.acceleration), REPORT_DECIMALS),
+        "caipi_convention": (
+            "inter-band phase phi = 2 pi q / (2R), q = PE line offset from ky = 0 wrapped into "
+            "(-R, R]; band 0 exp(+i phi/2), band 1 exp(-i phi/2), times the measured slice phase"
+        ),
+        "caipi_phase_sha256": array_sha256(case_encoding["caipi_phase"]),
+        "wave_axes": axes,
+        "noise": (
+            "every synthetic line adds two measured readouts: noise variance twice that of one "
+            "prospective MB2 readout"
+        ),
+    }
 
 
 def _validate_solver_settings(
@@ -1008,11 +1729,16 @@ def reconstruct_tse_retro_case(
 ) -> dict[str, Any]:
     """Prepare and reconstruct one retrospective Wave-TSE case.
 
+    An MB2 source supports R 3 and R 5 on the native or low-resolution grid;
+    an MB1 source supports any R on those grids and synthetic MB2 cases. The
+    case is checked against the measured encoding before its folder is
+    created.
+
     Args:
         twix: Measured Wave-TSE TWIX file, fully sampled along PE.
         output_root: Reconstruction root that holds ``vccN/normal``.
         seq: Matching Pulseq file with the appended calibration.
-        grid: ``native`` or ``lin-low-resolution``.
+        grid: ``native``, ``lin-low-resolution`` or ``synthetic-mb2``.
         acceleration: Retrospective PE acceleration.
         virtual_coils: Virtual-coil count of the ``vccN`` tree.
         espirit_crop: ESPIRiT eigenvalue crop of the coil maps; 0 keeps the
@@ -1034,8 +1760,9 @@ def reconstruct_tse_retro_case(
     Raises:
         FileNotFoundError: If the normal calibration is absent or incomplete.
         ValueError: If the inputs or settings do not match the normal folder
-            or a saved case, the source is not fully sampled, or a pinned
-            numerical gate fails.
+            or a saved case, the source is not fully sampled, the source does
+            not support the case (:func:`plan_tse_retro_case`,
+            :func:`check_retro_case_source`), or a pinned numerical gate fails.
         RuntimeError: If CUDA is requested but unavailable, or the disk is
             nearly full.
 
@@ -1073,6 +1800,10 @@ def reconstruct_tse_retro_case(
         fov_y_mm=float(meta["fov"][1]) * 1e3,
         lr_pe_resolution_mm=lr_pe_resolution_mm,
     )
+    # Encoding of the case grid; a case that the source does not support is
+    # rejected before its folder is created.
+    case_encoding = case_encoding_tables(context.encoding, case)
+    phase_pattern = check_retro_case_source(case, case_encoding)
     case_dir = context.standard_root / "retro" / case.case_id
     folders = up.output_folders(case_dir)
     up.start_log(folders)
@@ -1084,8 +1815,7 @@ def reconstruct_tse_retro_case(
     # After the Ry 1 gate and inside the case log: slice order of the coil maps.
     verify_single_band_mapping(context)
 
-    # Encoding and geometry of the case grid.
-    case_encoding = retro_encoding(context.encoding, case)
+    # Geometry of the case grid.
     low_resolution = case.grid == LOW_RESOLUTION_GRID
     case_meta = low_resolution_calibration_meta(meta, case) if low_resolution else meta
     center = (
@@ -1097,6 +1827,10 @@ def reconstruct_tse_retro_case(
     case_audit["matrix"] = [nx, case.target_ny, nslices]
     case_audit["voxel_mm"] = [float(audit["voxel_mm"][0]), case.pe_resolution_mm, float(audit["voxel_mm"][2])]
     case_audit["center_sct_mm"] = center
+    if case.synthetic:
+        # The pinned solver selects its MB2 path (CG-SENSE over both bands)
+        # from the audit; the Wave axes stay those of the measured scan.
+        case_audit["MB"] = case.multiband
 
     normal_cache = context.calibration_folders["cache"]
     report = {
@@ -1124,14 +1858,20 @@ def reconstruct_tse_retro_case(
         },
         "sampling": {
             "mask_kind": LINE_LATTICE_MASK_KIND,
-            "construction": "measured PE lines of the case grid on one regular lattice; "
-                            "no interpolation, forward simulation or calibration lines",
+            "construction": (
+                "measured PE lines of both single-band slices of each pair on one regular "
+                "lattice, multiplied by the CAIPI phase of their band and added; no "
+                "interpolation, forward simulation or calibration lines"
+                if case.synthetic
+                else "measured PE lines of the case grid on one regular lattice; "
+                     "no interpolation, forward simulation or calibration lines"
+            ),
             "retained_line_count": int(case.target_lines.size),
             "full_grid_line_count": case.target_ny,
             "retained_source_lin": case.source_lines.tolist(),
             "mask_sha256": array_sha256(case_encoding["mask"]),
         },
-        "inter_band_phase": inter_band_phase_pattern(case_encoding["phase"], case.target_lines),
+        "inter_band_phase": phase_pattern,
         "geometry": {
             "matrix": case_audit["matrix"],
             "voxel_mm": case_audit["voxel_mm"],
@@ -1153,6 +1893,8 @@ def reconstruct_tse_retro_case(
             "tolerance": float(tolerance),
         },
     }
+    if case.synthetic:
+        report["synthetic_mb2"] = synthetic_mb2_summary(meta, case, case_encoding, audit)
     up.ensure_json(folders["reports"] / RETRO_CASE_REPORT, report)
     _ensure_case_encoding(up, folders["cache"] / "encoding.npz", case_encoding)
     calibration_folders = (
