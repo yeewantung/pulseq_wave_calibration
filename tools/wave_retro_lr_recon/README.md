@@ -799,9 +799,8 @@ the crop zeroes them where the largest ESPIRiT eigenvalue is not above the
 value, which keeps an accelerated solve from amplifying noise outside the
 object. Results carry the crop in their file tag (`lambda0_crop0p8`;
 `--espirit-crop 0` gives `lambda0`), and several tags may share one folder.
-Everything runs on the CPU by default. `-g` runs the solver on CUDA through
-PyTorch, `--csm-device INDEX` runs ESPIRiT on that GPU (needs CuPy), and
-`--csm-workers N` runs CPU ESPIRiT in N processes.
+Everything runs on the CPU by default; [run time](#run-time-gpu-and-cpu-threads)
+lists the GPU and CPU-thread options.
 
 ```text
 OUTPUT_ROOT/vcc24/
@@ -814,6 +813,52 @@ OUTPUT_ROOT/vcc24/
     ├── arrays/ cache/ figures/ logs/ reports/
     └── nifti/lambda0_crop0p8_{magnitude,phase}.nii.gz
 ```
+
+### Run time: GPU and CPU threads
+
+The two expensive steps are the 3D-ACS ESPIRiT coil maps and the iterative
+group solves. Both launchers take the same options for them:
+
+| Option | Step | Hardware |
+| --- | --- | --- |
+| `-g` | lambda-0 CG-SENSE and the optional L1 solve | PyTorch on CUDA (pinned `--device cuda`) |
+| `--csm-device INDEX` | ESPIRiT coil maps | SigPy on GPU `INDEX`; needs CuPy (see [`SETUP.md`](SETUP.md)) |
+| `--csm-workers N` | ESPIRiT coil maps | N single-threaded CPU processes; not with `--csm-device` |
+| `--threads N` | PyTorch work on the CPU, including a CPU solve | N PyTorch CPU threads; default: PyTorch's choice, one per physical core |
+
+These options choose hardware only. The provenance checks do not compare
+them, so a stopped run may resume on another device, and the normal and
+retrospective runs of one output root may use different settings. On a GPU
+machine, add the GPU options to both launchers, for example:
+
+```bash
+scripts/sample_tse_normal_recon.sh \
+    /path/to/measured_wave_tse.dat \
+    /path/to/output_root \
+    /path/to/matching_wave_tse_cal.seq \
+    -g --csm-device 0 --threads 12
+```
+
+Measured on one workstation (60-core CPU, one GPU) for the `440 x 440 x 50`
+reference protocol with 24 virtual coils:
+
+- With these options, the complete MB2 normal reconstruction (input check,
+  calibration, and 25 slice groups) took about 4 min.
+- ESPIRiT for a 440-sample readout took 100 to 200 s with `--csm-device 0`
+  and 240 to 380 s with `--csm-workers 16`. Serial CPU ESPIRiT, the default,
+  needs several seconds for each of the 440 readout positions. The
+  retrospective launcher reuses the maps of the normal calibration, so
+  `--csm-device` matters there only when no normal calibration exists yet or
+  for a low-resolution case, which estimates maps on its own PE grid.
+- One application of the MB2 normal operator, the work of one CG iteration,
+  took 0.009 s on the GPU. On the CPU it took 1.35 s with 1 thread, 0.25 s
+  with 8, 0.22 s with 12, and 0.15 s with 48 or 60 threads: more than about
+  12 threads gains little, and `--threads 8` to `12` leaves cores of a shared
+  server for others. With `-g`, `--threads` affects only the CPU steps around
+  the GPU solve.
+- CG needed 5 to 6 iterations per MB2 R1 group, 13 to 17 per retrospective
+  R3 group, and 44 to 58 per R5 group, so a CPU solve of the R5 case takes
+  minutes where the GPU solve takes seconds.
 
 ### 1. Normal reconstruction
 
