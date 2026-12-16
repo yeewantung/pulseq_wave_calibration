@@ -81,7 +81,8 @@ intentionally excludes ROVir and N4. The single `OUTPUT_ROOT/nifti_collection/` 
 and MPRAGE ROVir variants additive.
 
 Wave-TSE uses the same 24 virtual coils, with its own ESPIRiT crop 0.8 and
-lambda-0 CG-SENSE below `OUTPUT_ROOT/vcc24/{normal,retro}`. It has no
+lambda-0 CG-SENSE (optionally also L1-wavelet FISTA) below
+`OUTPUT_ROOT/vcc24/{normal,retro}`. It has no
 reconstruction profiles: every completed solution of the pinned implementation
 is one collection branch named by its file tag (`lambda0_crop0p8` by default).
 ROVir, N4, the prewhitening switch, custom CSM and the metal mode do not apply
@@ -892,8 +893,8 @@ Wave PSF coefficients are those of the normal calibration; the PSF is
 evaluated directly on the PE grid of the case. Native-grid and synthetic MB2
 cases use the normal coil maps. The maps of an optional low-resolution case are estimated
 by the pinned 3D-ACS ESPIRiT on the low-resolution PE grid from the same ACS
-data. The solver and its settings are those of the normal reconstruction, and
-retrospective cases are lambda-0 only. A low-resolution NIfTI is registered
+data. The lambda-0 solver and its settings are those of the normal
+reconstruction; an L1-wavelet solve is optional (below). A low-resolution NIfTI is registered
 to the normal one: both describe the same voxel positions, with a larger PE
 voxel.
 
@@ -914,7 +915,46 @@ a synthetic MB2 case adds its slice pairs, band separation, CAIPI shift and
 convention, Wave axes, and noise note under `synthetic_mb2`.
 A rerun resumes from saved checkpoints; other inputs or settings are rejected.
 
-Two properties of a retrospective TSE case differ from a prospective scan of
+#### Optional L1-wavelet solve
+
+`--l1-threshold-multiple C` also solves every case with the L1-wavelet FISTA
+of the pinned implementation, after its lambda-0 solve:
+
+```bash
+scripts/sample_tse_retro_lr_recon.sh \
+    /path/to/measured_wave_tse.dat \
+    /path/to/output_root \
+    /path/to/matching_wave_tse_cal.seq \
+    -g --l1-threshold-multiple 0.5
+```
+
+The pinned L1 solve runs unchanged with the data loader of the case, so its
+noise model is measured on the retained lines of each case: the coil
+covariance on the far readout margins, the readout noise profile from the
+outer 30% of the PE lines of the central group, and the band weights
+`lambda_b = C * sigma_b * mean diag(A^H A)_b` from a noise-only lambda-0
+solve of each group. For a synthetic MB2 case the margins carry the noise of
+both summed readouts, so the weights follow its doubled noise variance.
+FISTA starts from the lambda-0 solution of the case and, with an ESPIRiT
+crop, keeps the image zero where the cropped coil maps are zero; the method
+and its gates are documented in `external/wave-tse/docs/reconstruction.md`.
+
+The solve is tagged `l1c<C>` plus the crop suffix (`l1c0p5_crop0p8`) and
+adds its noise profile, noise-only reports, group checkpoints, volume,
+NIfTIs, and `reports/<tag>_{settings,completed}.json` to the case folder;
+`--l1-wavelet-levels`, `--l1-max-iterations`, and `--l1-tolerance`
+(defaults 3, 300, and 1e-4) extend the tag when they differ from the
+defaults. A completed lambda-0 case is reused, so the option can be added to
+an existing retrospective tree, and several values of C share one folder.
+The input check rejects the whole batch before anything is written when a
+case lies on the low-resolution grid, whose outer PE lines lie inside the
+measured k-space rather than at its edge, or when the matrix is not
+divisible by `2**levels`. On one GPU, the L1 solve of a `440 x 440 x 50`
+case took 43 to 74 s after its lambda-0 solve. C = 0.5 was chosen on one
+7 T MB2 x Ry 4 scan (see the wave-tse documentation) and has not been
+reviewed for retrospective cases.
+
+Three properties of a retrospective TSE case differ from a prospective scan of
 the same acceleration and must be considered when the images are interpreted:
 
 - **CAIPI.** The retained lines of an MB2 scan keep their measured slice
@@ -968,7 +1008,8 @@ The collection is written to `OUTPUT_ROOT/nifti_collection`. NIfTIs are
 copied byte-for-byte as
 `sub-<case>_acq-<wave|cartesian>_part-<mag|phase>_WaveTSE<Tag>.nii.gz`,
 for example
-`sub-native_mb2xr3_acq-wave_part-mag_WaveTSELambda0Crop0p8.nii.gz`. The pinned
+`sub-native_mb2xr3_acq-wave_part-mag_WaveTSELambda0Crop0p8.nii.gz`, or
+`..._WaveTSEL1c0p5Crop0p8.nii.gz` for the branch of an L1 solve. The pinned
 export writes no sidecars, so the builder writes one JSON sidecar per NIfTI
 with the case, branch, geometry, acceleration, timing, and source hashes.
 `multiband` is that of the image (2 for a synthetic MB2 case),
@@ -997,7 +1038,11 @@ retrospective default batch, collection) has been run, with 20 virtual coils,
 on in-vivo MB2 x R1 and MB1 x R1 Wave scans of the `seq_tse/` sequences, and the input check
 rejected both swapped TWIX/sequence pairs before writing anything; earlier
 versions were also run on single-band no-Wave and MB2 Wave phantom Ry 1
-scans. Retrospective and synthetic MB2 output should not be described as
+scans. The optional retrospective L1 solve (C = 0.5, 24 virtual coils) has
+been run on the MB2 R3 and R5 cases and on the MB1 native and synthetic MB2
+R3 cases of those scans: FISTA converged in every group, the images stay zero
+outside the coil-map support, an existing lambda-0 tree was reused, and the
+collection added the L1 branch. Retrospective and synthetic MB2 output should not be described as
 real-data validated until all of its slices have been visually reviewed.
 
 ## Environment

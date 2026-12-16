@@ -6,8 +6,9 @@ audit of the same files in OUTPUT_ROOT/vccN/normal is reused), so nothing is
 written to the output root when the check fails. The detected acquisition
 (MB1 or MB2, Ry, Wave axes) is printed to stderr. With --retro, the
 retrospective cases are resolved for the measured multiband factor, checked
-against the measured encoding and printed to stdout as GRID:R, one per line.
-Options after a "--" argument go unchanged to the pinned audit stage.
+against the measured encoding (and, with --l1-threshold-multiple, against the
+L1-wavelet solve) and printed to stdout as GRID:R, one per line. Options after
+a "--" argument go unchanged to the pinned audit stage.
 """
 
 from __future__ import annotations
@@ -24,7 +25,9 @@ from wave_retro_lr.tse import (  # noqa: E402
     TSE_DEFAULT_LR_PE_RESOLUTION_MM,
     TSE_DEFAULT_VIRTUAL_COILS,
     TseInputError,
+    add_l1_arguments,
     check_tse_inputs,
+    l1_settings_from_arguments,
     parse_retro_case_spec,
     resolve_retro_cases,
 )
@@ -81,6 +84,10 @@ def _parser() -> argparse.ArgumentParser:
         type=Path,
         help="Parent of the temporary audit folder (default: the system temporary folder).",
     )
+    # With --retro: the L1 options of the retrospective cases, checked here
+    # before anything is written. The normal launcher passes L1 options to the
+    # pinned command line after "--" instead.
+    add_l1_arguments(parser)
     return parser
 
 
@@ -121,6 +128,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = _parser().parse_args(own)
     if args.case and not args.retro:
         raise ValueError("--case needs --retro.")
+    l1 = l1_settings_from_arguments(args)
+    if l1 is not None and not args.retro:
+        raise ValueError(
+            "--l1-threshold-multiple needs --retro; for the normal reconstruction, pass it to the "
+            "pinned command line after --."
+        )
     specs = [parse_retro_case_spec(item) for item in args.case]
     check = check_tse_inputs(
         args.twix,
@@ -134,14 +147,20 @@ def main(argv: Sequence[str] | None = None) -> int:
     print(f"Input check passed ({check.source}): {check.summary()}", file=sys.stderr)
     if not args.retro:
         return 0
-    cases = resolve_retro_cases(check, specs, lr_pe_resolution_mm=args.lr_pe_resolution_mm)
+    cases = resolve_retro_cases(
+        check,
+        specs,
+        lr_pe_resolution_mm=args.lr_pe_resolution_mm,
+        l1_wavelet_levels=None if l1 is None else l1.wavelet_levels,
+    )
     for case, pattern in cases:
         shift = ""
         if case.multiband == 2:
             shift = f", CAIPI shift FOV/{2 * case.acceleration}"
+        solve = "" if l1 is None else f"; lambda 0, then L1-wavelet C = {l1.threshold_multiple:g}"
         print(
             f"  case {case.grid}:{case.acceleration} -> retro/{case.case_id} "
-            f"({case.target_lines.size} of {case.target_ny} PE lines{shift}; {pattern['summary']})",
+            f"({case.target_lines.size} of {case.target_ny} PE lines{shift}; {pattern['summary']}{solve})",
             file=sys.stderr,
         )
         print(f"{case.grid}:{case.acceleration}")

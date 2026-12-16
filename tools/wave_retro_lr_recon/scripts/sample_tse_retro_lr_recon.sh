@@ -10,7 +10,9 @@ set -euo pipefail
 #   MB1 source: native MB1xR2, R3, R4 and synthetic MB2xR2, R3, R4 (slices p
 #               and p + N/2 added with CAIPI shifts FOV/4, FOV/6, FOV/8).
 # The PE-low-resolution case is not part of either batch and runs only on
-# request (--case lin-low-resolution:R).
+# request (--case lin-low-resolution:R). With --l1-threshold-multiple C, every
+# case is also solved with the L1-wavelet FISTA of the pinned implementation
+# after lambda 0 (native and synthetic-mb2 grids).
 
 usage() {
     echo "Usage: $0 TWIX.dat OUTPUT_ROOT SEQUENCE.seq [--virtual-coils N] [--espirit-crop C] [-g]"
@@ -18,12 +20,15 @@ usage() {
     echo "       [--tse-peorder PEORDER.mat] [--csm-device INDEX | --csm-workers N] [--threads N]"
     echo "       [--max-iterations N] [--tolerance VALUE] [--min-free-gib GIB]"
     echo "       [--psf-fit-range START STOP] [--psf-low-amplitude-c-fallback]"
+    echo "       [--l1-threshold-multiple C [--l1-wavelet-levels N] [--l1-max-iterations N] [--l1-tolerance VALUE]]"
     echo "Defaults: --virtual-coils 24, --espirit-crop 0.8, CPU, and the cases of the measured"
     echo "multiband factor: MB2 native:3 native:5; MB1 native:2 native:3 native:4 synthetic-mb2:2"
     echo "synthetic-mb2:3 synthetic-mb2:4. GRID is native, synthetic-mb2 (MB1 sources only) or"
     echo "lin-low-resolution (--lr-pe-resolution-mm, default 1); MB2 sources accept R 3 and 5 only."
     echo "Every case is checked before the first one runs. Repeat the calibration and solver"
-    echo "options of the normal reconstruction of the same OUTPUT_ROOT."
+    echo "options of the normal reconstruction of the same OUTPUT_ROOT. --l1-threshold-multiple C"
+    echo "also solves each case with the pinned L1-wavelet FISTA after lambda 0 (native and"
+    echo "synthetic-mb2 grids; tag l1c<C>_crop<crop>); a completed lambda-0 case is reused."
 }
 if [[ "${1:-}" == -h || "${1:-}" == --help ]]; then usage; exit 0; fi
 [[ $# -ge 3 ]] || { usage >&2; exit 2; }
@@ -32,7 +37,7 @@ VIRTUAL_COILS=24; ESPIRIT_CROP="0.8"; USE_GPU=false; LR_PE_RESOLUTION_MM="1"
 TSE_PEORDER=""; CSM_DEVICE="-1"; CSM_WORKERS=1; THREADS=""
 MAX_ITERATIONS=800; TOLERANCE="1e-6"; MIN_FREE_GIB=10
 PSF_FIT_START=""; PSF_FIT_STOP=""; PSF_C_FALLBACK=false
-CASES=()
+CASES=(); L1_ARGS=()
 need_value() { [[ $# -ge 2 ]] || { echo "Error: $1 needs a value." >&2; exit 2; }; }
 while (($#)); do
     case "$1" in
@@ -49,6 +54,7 @@ while (($#)); do
         --min-free-gib) need_value "$@"; MIN_FREE_GIB="$2"; shift 2 ;;
         --psf-fit-range) [[ $# -ge 3 ]] || { echo "Error: --psf-fit-range needs START STOP." >&2; exit 2; }; PSF_FIT_START="$2"; PSF_FIT_STOP="$3"; shift 3 ;;
         --psf-low-amplitude-c-fallback) PSF_C_FALLBACK=true; shift ;;
+        --l1-threshold-multiple|--l1-wavelet-levels|--l1-max-iterations|--l1-tolerance) need_value "$@"; L1_ARGS+=("$1" "$2"); shift 2 ;;
         -g) USE_GPU=true; shift ;;
         -h|--help) usage; exit 0 ;;
         *) echo "Error: unknown argument $1" >&2; usage >&2; exit 2 ;;
@@ -71,6 +77,7 @@ command -v python >/dev/null || { echo "Error: python is not on PATH." >&2; exit
 CHECK_ARGS=("$TWIX_FILE" "$SEQUENCE_FILE" --output-root "$OUTPUT_ROOT" --virtual-coils "$VIRTUAL_COILS" --retro --lr-pe-resolution-mm "$LR_PE_RESOLUTION_MM")
 [[ -n "$TSE_PEORDER" ]] && CHECK_ARGS+=(--tse-peorder "$TSE_PEORDER")
 for case_spec in ${CASES[@]+"${CASES[@]}"}; do CHECK_ARGS+=(--case "$case_spec"); done
+CHECK_ARGS+=(${L1_ARGS[@]+"${L1_ARGS[@]}"})
 CASE_LIST="$(python "$SCRIPT_DIR/tse_input_check.py" "${CHECK_ARGS[@]}")"
 [[ -n "$CASE_LIST" ]] || { echo "Error: the input check resolved no retrospective case." >&2; exit 2; }
 mapfile -t CASES <<< "$CASE_LIST"
@@ -92,6 +99,7 @@ CASE_ARGS+=(--csm-device "$CSM_DEVICE" --csm-workers "$CSM_WORKERS" --max-iterat
 [[ -n "$TSE_PEORDER" ]] && CASE_ARGS+=(--tse-peorder "$TSE_PEORDER")
 [[ -n "$THREADS" ]] && CASE_ARGS+=(--threads "$THREADS")
 [[ "$USE_GPU" == true ]] && CASE_ARGS+=(--device cuda)
+CASE_ARGS+=(${L1_ARGS[@]+"${L1_ARGS[@]}"})
 for case_spec in "${CASES[@]}"; do
     python "$SCRIPT_DIR/tse_retro_recon.py" "${CASE_ARGS[@]}" --grid "${case_spec%%:*}" --acceleration "${case_spec##*:}"
 done

@@ -3,6 +3,8 @@
 
 An MB2 scan supports native or low-resolution R 3 and R 5; an MB1 scan
 supports native or low-resolution R of at least 2 and synthetic MB2 cases.
+With --l1-threshold-multiple, a native or synthetic MB2 case is also solved
+with the L1-wavelet FISTA of the pinned implementation after lambda 0.
 """
 
 from __future__ import annotations
@@ -23,6 +25,8 @@ from wave_retro_lr.tse import (  # noqa: E402
     TSE_DEFAULT_TOLERANCE,
     TSE_DEFAULT_VIRTUAL_COILS,
     TSE_GRIDS,
+    add_l1_arguments,
+    l1_settings_from_arguments,
     reconstruct_tse_retro_case,
 )
 
@@ -101,6 +105,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--tse-peorder", type=Path, help="TSE *_PEorder.mat sidecar; found beside the sequence otherwise."
     )
+    add_l1_arguments(parser)
     return parser
 
 
@@ -115,6 +120,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     """
 
     args = _parser().parse_args(argv)
+    l1 = l1_settings_from_arguments(args)
     result = reconstruct_tse_retro_case(
         args.twix,
         args.output,
@@ -132,8 +138,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         tolerance=args.tolerance,
         min_free_gib=args.min_free_gib,
         peorder=args.tse_peorder,
+        l1=l1,
     )
     print(f"Retrospective Wave-TSE case complete: {result['case_directory']} ({result['tag']})")
+    if "l1" in result:
+        print(
+            f"Retrospective Wave-TSE L1 complete: {result['case_directory']} ({result['l1']['tag']}; "
+            f"FISTA converged in {result['l1']['fista_converged_groups']} of {result['l1']['groups']} groups)"
+        )
     return 0
 
 

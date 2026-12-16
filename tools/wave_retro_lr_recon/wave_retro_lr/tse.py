@@ -17,8 +17,10 @@ sampled along PE (Ry 1):
   at unchanged FOV and then the same kind of lattice.
 
 Every case is solved by the group solver of the pinned implementation
-(lambda-0 CG-SENSE through the Wave operator). Only its group data loader is
-replaced for the duration of the solve: the replacement reads the retained
+(lambda-0 CG-SENSE through the Wave operator) and, on request, also by its
+L1-wavelet FISTA solve with the noise of the case data (native and synthetic
+MB2 grids). Only its group data loader is replaced for the duration of the
+solves: the replacement reads the retained
 measured lines and places them on the case grid (for a synthetic case: forms
 the CAIPI-weighted sum of the two slices). Noise whitening, coil compression,
 the coil maps, the Wave PSF coefficients and the slice mapping are those of
@@ -68,11 +70,20 @@ TSE_DEFAULT_LR_PE_RESOLUTION_MM = 1.0
 TSE_DEFAULT_MAX_ITERATIONS = 800
 TSE_DEFAULT_TOLERANCE = 1e-6
 TSE_DEFAULT_MIN_FREE_GIB = 10.0
+# Defaults of the pinned L1-wavelet options (L1_DEFAULT_LEVELS,
+# L1_DEFAULT_MAX_ITERATIONS, L1_DEFAULT_TOLERANCE of the pinned module).
+TSE_DEFAULT_L1_WAVELET_LEVELS = 3
+TSE_DEFAULT_L1_MAX_ITERATIONS = 300
+TSE_DEFAULT_L1_TOLERANCE = 1e-4
 
 NATIVE_GRID = "native"
 LOW_RESOLUTION_GRID = "lin-low-resolution"
 SYNTHETIC_MB2_GRID = "synthetic-mb2"
 TSE_GRIDS = (NATIVE_GRID, LOW_RESOLUTION_GRID, SYNTHETIC_MB2_GRID)
+# Grids on which the pinned L1 noise model runs: it takes the readout noise
+# profile from the outer 30% of the PE lines, which there lie at the outer
+# k-space of the measured scan.
+TSE_L1_GRIDS = (NATIVE_GRID, SYNTHETIC_MB2_GRID)
 SYNTHETIC_MULTIBAND = 2
 # Accelerations of an MB2 Ry 1 source: with its FOV/2 shift, only odd R keep
 # the shift of half the aliased FOV (R 3: FOV/6, R 5: FOV/10).
@@ -193,6 +204,165 @@ class TseRetroCase:
             definition["source_multiband"] = self.source_multiband
             definition["caipi_shift_fraction_of_fov"] = round(1 / (2 * self.acceleration), REPORT_DECIMALS)
         return definition
+
+
+@dataclass(frozen=True)
+class TseL1Settings:
+    """L1-wavelet options of the pinned implementation for retrospective cases.
+
+    The pinned solve minimizes the data term plus ``lambda_b`` times the L1
+    norm of an orthonormal periodized wavelet transform of each band, with
+    ``lambda_b = C * sigma_b * mean diag(A^H A)_b`` set from the noise of the
+    case data (see the pinned ``reconstruct_l1``).
+
+    Attributes:
+        threshold_multiple: ``C`` of ``--l1-threshold-multiple``.
+        wavelet_levels: Periodized wavelet levels; the native matrix sizes
+            must be divisible by ``2**levels``.
+        max_iterations: FISTA iteration budget per slice group.
+        tolerance: Relative image-change tolerance of FISTA.
+
+    Raises:
+        ValueError: On construction, for a ``C`` that is not positive and
+            finite, a nonpositive level count or iteration budget, or a
+            tolerance outside (0, 1), as the pinned parser does.
+    """
+
+    threshold_multiple: float
+    wavelet_levels: int = TSE_DEFAULT_L1_WAVELET_LEVELS
+    max_iterations: int = TSE_DEFAULT_L1_MAX_ITERATIONS
+    tolerance: float = TSE_DEFAULT_L1_TOLERANCE
+
+    def __post_init__(self) -> None:
+        """Validate the options with the rules of the pinned command line.
+
+        Raises:
+            ValueError: For an invalid option.
+        """
+
+        if not 0 < float(self.threshold_multiple) < math.inf:
+            raise ValueError("--l1-threshold-multiple must be positive and finite.")
+        if int(self.wavelet_levels) < 1 or int(self.max_iterations) < 1:
+            raise ValueError("--l1-wavelet-levels and --l1-max-iterations must be positive.")
+        if not 0 < float(self.tolerance) < 1:
+            raise ValueError("--l1-tolerance must lie in (0, 1).")
+
+    def pinned_args(self) -> dict[str, Any]:
+        """Return the options under the attribute names of the pinned parser.
+
+        Returns:
+            ``l1_threshold_multiple``, ``l1_wavelet_levels``,
+            ``l1_max_iterations`` and ``l1_tolerance``.
+        """
+
+        return {
+            "l1_threshold_multiple": float(self.threshold_multiple),
+            "l1_wavelet_levels": int(self.wavelet_levels),
+            "l1_max_iterations": int(self.max_iterations),
+            "l1_tolerance": float(self.tolerance),
+        }
+
+
+def add_l1_arguments(parser: Any) -> None:
+    """Add the L1-wavelet options of retrospective cases to a command-line parser.
+
+    Args:
+        parser: ``argparse.ArgumentParser`` of a TSE script.
+
+    Returns:
+        None. Adds ``--l1-threshold-multiple``, ``--l1-wavelet-levels``,
+        ``--l1-max-iterations`` and ``--l1-tolerance`` (the names of the pinned
+        command line); the last three default to ``None`` so that
+        :func:`l1_settings_from_arguments` can refuse them without the first.
+    """
+
+    group = parser.add_argument_group("L1-wavelet regularization (native and synthetic-mb2 grids)")
+    group.add_argument(
+        "--l1-threshold-multiple",
+        type=float,
+        metavar="C",
+        help="Also solve each case with the pinned L1-wavelet FISTA at lambda_b = C * sigma_b * mean "
+        "diag(A^H A)_b, with sigma_b measured on the case data; results are tagged l1c<C>.",
+    )
+    group.add_argument(
+        "--l1-wavelet-levels",
+        type=int,
+        help=f"Periodized wavelet levels (default {TSE_DEFAULT_L1_WAVELET_LEVELS}).",
+    )
+    group.add_argument(
+        "--l1-max-iterations",
+        type=int,
+        help=f"FISTA iteration budget per slice group (default {TSE_DEFAULT_L1_MAX_ITERATIONS}).",
+    )
+    group.add_argument(
+        "--l1-tolerance",
+        type=float,
+        help=f"Relative image-change tolerance of FISTA (default {TSE_DEFAULT_L1_TOLERANCE:g}).",
+    )
+
+
+def l1_settings_from_arguments(args: Any) -> TseL1Settings | None:
+    """Return the L1-wavelet settings of parsed :func:`add_l1_arguments` options.
+
+    Args:
+        args: Parsed arguments with the ``l1_*`` attributes.
+
+    Returns:
+        The settings, or ``None`` without ``--l1-threshold-multiple``.
+
+    Raises:
+        ValueError: If another L1 option is given without
+            ``--l1-threshold-multiple``, or an option is invalid.
+    """
+
+    others = {
+        "--l1-wavelet-levels": args.l1_wavelet_levels,
+        "--l1-max-iterations": args.l1_max_iterations,
+        "--l1-tolerance": args.l1_tolerance,
+    }
+    if args.l1_threshold_multiple is None:
+        given = [name for name, value in others.items() if value is not None]
+        if given:
+            raise ValueError(f"{', '.join(given)} needs --l1-threshold-multiple.")
+        return None
+    return TseL1Settings(
+        threshold_multiple=args.l1_threshold_multiple,
+        wavelet_levels=(
+            TSE_DEFAULT_L1_WAVELET_LEVELS if args.l1_wavelet_levels is None else args.l1_wavelet_levels
+        ),
+        max_iterations=(
+            TSE_DEFAULT_L1_MAX_ITERATIONS if args.l1_max_iterations is None else args.l1_max_iterations
+        ),
+        tolerance=TSE_DEFAULT_L1_TOLERANCE if args.l1_tolerance is None else args.l1_tolerance,
+    )
+
+
+def check_retro_l1_case(case: TseRetroCase, nx: int, levels: int) -> None:
+    """Require that one retrospective case supports the L1-wavelet solve.
+
+    Args:
+        case: Planned retrospective case.
+        nx: Native readout matrix size.
+        levels: Periodized wavelet levels.
+
+    Raises:
+        ValueError: For a grid outside :data:`TSE_L1_GRIDS` or a case matrix
+            whose sizes are not divisible by ``2**levels``.
+    """
+
+    if case.grid not in TSE_L1_GRIDS:
+        raise ValueError(
+            f"L1-wavelet regularization of retrospective cases runs on the native and synthetic-mb2 "
+            f"grids only; {case.case_id} is on the {case.grid} grid, where the outer 30% of the PE "
+            "lines, from which the pinned noise model takes the readout noise profile, lie inside the "
+            "measured k-space."
+        )
+    size = 2 ** int(levels)
+    if int(nx) % size or int(case.target_ny) % size:
+        raise ValueError(
+            f"The {nx} x {case.target_ny} matrix of {case.case_id} does not allow {levels} periodized "
+            f"wavelet levels; both sizes must be divisible by {size} (--l1-wavelet-levels)."
+        )
 
 
 def format_resolution_mm(value: float) -> str:
@@ -1281,6 +1451,7 @@ def resolve_retro_cases(
     specs: Sequence[tuple[str, int]] | None = None,
     *,
     lr_pe_resolution_mm: float = TSE_DEFAULT_LR_PE_RESOLUTION_MM,
+    l1_wavelet_levels: int | None = None,
 ) -> list[tuple[TseRetroCase, dict[str, Any]]]:
     """Resolve and check the retrospective cases of an audited scan.
 
@@ -1292,13 +1463,17 @@ def resolve_retro_cases(
         specs: Requested ``(grid, R)`` pairs; the default batch of the
             measured multiband factor when ``None`` or empty.
         lr_pe_resolution_mm: Requested PE spacing of the low-resolution grid.
+        l1_wavelet_levels: Wavelet levels of a requested L1-wavelet solve,
+            or ``None`` without one; every case is then also checked by
+            :func:`check_retro_l1_case`.
 
     Returns:
         ``(case, inter_band_phase_pattern)`` per requested case, in order.
 
     Raises:
         ValueError: If the scan is not fully sampled along PE, a case is
-            requested twice, or the source does not support a case.
+            requested twice, the source does not support a case, or a
+            requested L1 solve does not support it.
     """
 
     audit = check.audit
@@ -1323,6 +1498,8 @@ def resolve_retro_cases(
             raise ValueError(f"Case {grid}:{acceleration} ({case.case_id}) is requested twice.")
         seen.add(case.case_id)
         pattern = check_retro_case_source(case, case_encoding_tables(check.encoding, case))
+        if l1_wavelet_levels is not None:
+            check_retro_l1_case(case, int(check.audit["matrix"][0]), l1_wavelet_levels)
         resolved.append((case, pattern))
     return resolved
 
@@ -1723,6 +1900,62 @@ def _prepare_low_resolution_maps(
     return folders
 
 
+def reconstruct_retro_l1(
+    up: Any,
+    case: TseRetroCase,
+    context: Any,
+    case_meta: Mapping[str, Any],
+    calibration_folders: Mapping[str, Path],
+    folders: Mapping[str, Path],
+    case_encoding: Mapping[str, np.ndarray],
+    case_audit: Mapping[str, Any],
+    args: Any,
+    baseline: np.ndarray,
+) -> tuple[str, list[dict[str, Any]]]:
+    """Solve one retrospective case with the pinned L1-wavelet FISTA.
+
+    The pinned ``reconstruct_l1`` runs unchanged while the case data loader
+    replaces the pinned one, so its noise model (far-margin coil covariance,
+    readout profile from the outer PE lines, noise-only lambda-0 solves) is
+    measured on the retained lines of the case, and FISTA starts from the
+    lambda-0 solution of the case.
+
+    Args:
+        up: Pinned wave-tse module.
+        case: Retrospective case.
+        context: Normal context (``scan``, ``basis``, ``cal_encoding``,
+            ``psf_fit``; :class:`TseNormalContext`).
+        case_meta: Calibration metadata on the case grid.
+        calibration_folders: Calibration folders whose coil maps the case uses.
+        folders: Typed folders of the case.
+        case_encoding: Case encoding tables.
+        case_audit: Audit of the case grid (multiband factor, matrix, voxel
+            size, stack center).
+        args: Namespace of the pinned solver settings, including the
+            ``l1_*`` options of :meth:`TseL1Settings.pinned_args`.
+        baseline: Complex lambda-0 volume of the case (Nx, Ny, slice).
+
+    Returns:
+        ``(tag, group_reports)``: the L1 file tag (with the crop suffix) and
+        the pinned group reports.
+
+    Side Effects:
+        The pinned solve writes the noise profile, the noise-only results,
+        group checkpoints, the volume, its NIfTI export and
+        ``reports/<tag>_{settings,completed}.json`` into the case folder.
+    """
+
+    with retro_group_loader(up, case):
+        _, group_reports = up.reconstruct_l1(
+            context.scan, case_meta, context.basis, calibration_folders, folders, case_encoding,
+            context.cal_encoding, context.psf_fit, case_audit, args, baseline,
+        )
+    tag = up.l1_tag(
+        args.l1_threshold_multiple, args.l1_wavelet_levels, args.l1_max_iterations, args.l1_tolerance
+    ) + up.crop_suffix(args.espirit_crop)
+    return tag, group_reports
+
+
 def reconstruct_tse_retro_case(
     twix: str | Path,
     output_root: str | Path,
@@ -1741,6 +1974,7 @@ def reconstruct_tse_retro_case(
     tolerance: float = TSE_DEFAULT_TOLERANCE,
     min_free_gib: float = TSE_DEFAULT_MIN_FREE_GIB,
     peorder: str | Path | None = None,
+    l1: TseL1Settings | None = None,
 ) -> dict[str, Any]:
     """Prepare and reconstruct one retrospective Wave-TSE case.
 
@@ -1767,17 +2001,22 @@ def reconstruct_tse_retro_case(
         tolerance: Relative CG-SENSE residual tolerance.
         min_free_gib: Free space required below the case folder [GiB].
         peorder: Optional ``*_PEorder.mat`` sidecar.
+        l1: Optional L1-wavelet settings; the case is then also solved by
+            :func:`reconstruct_retro_l1` after its lambda-0 solve (native
+            and synthetic MB2 grids only).
 
     Returns:
         Summary with the case definition, the case folder, the solver tag and
-        the NIfTI paths.
+        the NIfTI paths, and under ``l1`` the L1 tag, its NIfTI paths and the
+        number of groups whose FISTA converged.
 
     Raises:
         FileNotFoundError: If the normal calibration is absent or incomplete.
         ValueError: If the inputs or settings do not match the normal folder
             or a saved case, the source is not fully sampled, the source does
             not support the case (:func:`plan_tse_retro_case`,
-            :func:`check_retro_case_source`), or a pinned numerical gate fails.
+            :func:`check_retro_case_source`, :func:`check_retro_l1_case`), or a
+            pinned numerical gate fails.
         RuntimeError: If CUDA is requested but unavailable, or the disk is
             nearly full.
 
@@ -1785,7 +2024,8 @@ def reconstruct_tse_retro_case(
         Writes ``OUTPUT_ROOT/vccN/retro/<case>/{arrays,cache,nifti,figures,
         reports,logs}`` (and ``calibration`` for the low-resolution grid).
         Nothing is overwritten; a rerun with the same inputs and settings
-        resumes from the saved checkpoints.
+        resumes from the saved checkpoints, so an L1 solve can be added to a
+        completed lambda-0 case.
     """
 
     _validate_solver_settings(espirit_crop, max_iterations, tolerance, min_free_gib)
@@ -1819,6 +2059,9 @@ def reconstruct_tse_retro_case(
     # rejected before its folder is created.
     case_encoding = case_encoding_tables(context.encoding, case)
     phase_pattern = check_retro_case_source(case, case_encoding)
+    if l1 is not None:
+        check_retro_l1_case(case, nx, l1.wavelet_levels)
+        up.check_l1_support({"MB": case.multiband}, {"Nx": nx, "Ny": case.target_ny}, l1.wavelet_levels)
     case_dir = context.standard_root / "retro" / case.case_id
     folders = up.output_folders(case_dir)
     up.start_log(folders)
@@ -1928,6 +2171,7 @@ def reconstruct_tse_retro_case(
         tolerance=float(tolerance),
         min_free_gib=float(min_free_gib),
         espirit_crop=float(espirit_crop),
+        **({} if l1 is None else l1.pinned_args()),
     )
     up.LOGGER.info(
         "Retrospective case %s: %d of %d PE lines, PE voxel %.4g mm; %s",
@@ -1956,9 +2200,20 @@ def reconstruct_tse_retro_case(
     }
     up.ensure_json(folders["reports"] / f"{tag}_completed.json", completed)
     up.LOGGER.info("Retrospective case %s complete: %s", case.case_id, folders["nifti"] / f"{tag}_magnitude.nii.gz")
-    return {
+    summary = {
         "case": case.to_json(),
         "case_directory": str(case_dir),
         "tag": tag,
         "nifti": {part: str(case_dir / name) for part, name in nifti.items()},
     }
+    if l1 is not None:
+        l1_tag, l1_reports = reconstruct_retro_l1(
+            up, case, context, case_meta, calibration_folders, folders, case_encoding, case_audit, args, image
+        )
+        summary["l1"] = {
+            "tag": l1_tag,
+            "nifti": {part: str(folders["nifti"] / f"{l1_tag}_{part}.nii.gz") for part in ("magnitude", "phase")},
+            "fista_converged_groups": sum(bool(item["fista"]["converged"]) for item in l1_reports),
+            "groups": len(l1_reports),
+        }
+    return summary

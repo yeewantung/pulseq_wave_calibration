@@ -23,15 +23,22 @@ from wave_retro_lr.tse import (  # noqa: E402
     LOW_RESOLUTION_GRID,
     NATIVE_GRID,
     SYNTHETIC_MB2_GRID,
+    TSE_DEFAULT_L1_MAX_ITERATIONS,
+    TSE_DEFAULT_L1_TOLERANCE,
+    TSE_DEFAULT_L1_WAVELET_LEVELS,
     TseInputCheck,
     TseInputError,
+    TseL1Settings,
+    add_l1_arguments,
     caipi_band_phases,
     case_encoding_tables,
     check_retro_case_source,
+    check_retro_l1_case,
     check_tse_inputs,
     default_retro_case_specs,
     format_resolution_mm,
     inter_band_phase_pattern,
+    l1_settings_from_arguments,
     low_resolution_calibration_meta,
     low_resolution_pe_matrix,
     low_resolution_stack_center,
@@ -42,6 +49,7 @@ from wave_retro_lr.tse import (  # noqa: E402
     parse_retro_case_spec,
     pe_index_map,
     plan_tse_retro_case,
+    reconstruct_retro_l1,
     resolve_retro_cases,
     retro_case_id,
     retro_encoding,
@@ -627,6 +635,27 @@ class TseCaseResolutionTests(unittest.TestCase):
         requested = resolve_retro_cases(self._check(1), [(LOW_RESOLUTION_GRID, 2)])
         self.assertEqual(requested[0][0].case_id, "lr_pe_1mm_mb1xr2")
 
+    def test_l1_request_is_checked_for_every_case(self) -> None:
+        """Accept L1 on native and synthetic MB2 cases and reject the whole batch otherwise.
+
+        Returns:
+            None.
+        """
+
+        single = resolve_retro_cases(self._check(1), l1_wavelet_levels=3)
+        self.assertEqual(len(single), len(MB1_DEFAULT_CASES))
+        self.assertEqual(len(resolve_retro_cases(self._check(2), l1_wavelet_levels=3)), 2)
+        with self.assertRaisesRegex(ValueError, "native and synthetic-mb2 grids only"):
+            resolve_retro_cases(
+                self._check(2), [(NATIVE_GRID, 3), (LOW_RESOLUTION_GRID, 3)], l1_wavelet_levels=3
+            )
+        # 440 is divisible by 8 but not by 16.
+        with self.assertRaisesRegex(ValueError, "does not allow 4 periodized wavelet levels"):
+            resolve_retro_cases(self._check(1), l1_wavelet_levels=4)
+        low = plan_tse_retro_case(LOW_RESOLUTION_GRID, 2, multiband=1, ny=440, fov_y_mm=220.0)
+        with self.assertRaisesRegex(ValueError, "lin-low-resolution grid"):
+            check_retro_l1_case(low, 440, 2)
+
     def test_summary_names_the_reconstruction_of_the_source(self) -> None:
         """Describe MB1 and MB2 scans with their Wave axes and solver.
 
@@ -637,6 +666,101 @@ class TseCaseResolutionTests(unittest.TestCase):
         self.assertIn("MB1, Ry 1, Wave y, 50 slice groups", self._check(1).summary())
         self.assertIn("single-band", self._check(1).summary())
         self.assertIn("MB2, Ry 1, Wave yz, 25 slice groups", self._check(2).summary())
+
+
+class TseL1Tests(unittest.TestCase):
+    """Verify the L1-wavelet options and the L1 solve of a retrospective case."""
+
+    def test_settings_follow_the_pinned_rules(self) -> None:
+        """Keep the pinned defaults and names and reject the values the pinned parser rejects.
+
+        Returns:
+            None.
+        """
+
+        settings = TseL1Settings(0.5)
+        self.assertEqual(
+            settings.pinned_args(),
+            {
+                "l1_threshold_multiple": 0.5,
+                "l1_wavelet_levels": TSE_DEFAULT_L1_WAVELET_LEVELS,
+                "l1_max_iterations": TSE_DEFAULT_L1_MAX_ITERATIONS,
+                "l1_tolerance": TSE_DEFAULT_L1_TOLERANCE,
+            },
+        )
+        for value in (0.0, -1.0, float("inf"), float("nan")):
+            with self.assertRaisesRegex(ValueError, "positive and finite"):
+                TseL1Settings(value)
+        with self.assertRaisesRegex(ValueError, "must be positive"):
+            TseL1Settings(0.5, wavelet_levels=0)
+        with self.assertRaisesRegex(ValueError, "must be positive"):
+            TseL1Settings(0.5, max_iterations=0)
+        for tolerance in (0.0, 1.0):
+            with self.assertRaisesRegex(ValueError, "--l1-tolerance"):
+                TseL1Settings(0.5, tolerance=tolerance)
+
+    def test_other_options_need_the_threshold_multiple(self) -> None:
+        """Return no settings without C, refuse the other options alone, fill in the defaults.
+
+        Returns:
+            None.
+        """
+
+        import argparse
+
+        parser = argparse.ArgumentParser()
+        add_l1_arguments(parser)
+        self.assertIsNone(l1_settings_from_arguments(parser.parse_args([])))
+        with self.assertRaisesRegex(ValueError, "--l1-wavelet-levels needs --l1-threshold-multiple"):
+            l1_settings_from_arguments(parser.parse_args(["--l1-wavelet-levels", "2"]))
+        settings = l1_settings_from_arguments(
+            parser.parse_args(["--l1-threshold-multiple", "1", "--l1-tolerance", "1e-5"])
+        )
+        self.assertEqual(settings, TseL1Settings(1.0, tolerance=1e-5))
+
+    def test_l1_solve_reads_the_case_data(self) -> None:
+        """Run the pinned L1 solve under the case loader with the L1 options, then restore the loader.
+
+        Returns:
+            None.
+        """
+
+        measured = object()
+        calls = []
+
+        def reconstruct_l1(*arguments):
+            """Record the loader in force and the arguments of the pinned call."""
+
+            calls.append((up.load_group_data, arguments))
+            return np.zeros((4, 4, 2), np.complex64), [{"fista": {"converged": True}}]
+
+        up = SimpleNamespace(
+            load_group_data=measured,
+            read_records=None,
+            reconstruct_l1=reconstruct_l1,
+            l1_tag=lambda c, levels, iterations, tolerance: f"l1c{c:g}".replace(".", "p"),
+            crop_suffix=lambda crop: f"_crop{crop:g}".replace(".", "p") if crop else "",
+        )
+        context = SimpleNamespace(scan="scan", basis="basis", cal_encoding="cal", psf_fit="psf")
+        args = SimpleNamespace(espirit_crop=0.8, **TseL1Settings(0.5).pinned_args())
+        for grid, loader_name in (
+            (NATIVE_GRID, "make_retro_group_loader"),
+            (SYNTHETIC_MB2_GRID, "make_synthetic_mb2_group_loader"),
+        ):
+            case = plan_tse_retro_case(grid, 2, multiband=1, ny=16, fov_y_mm=16.0)
+            baseline = np.ones((4, 4, 2), np.complex64)
+            tag, reports = reconstruct_retro_l1(
+                up, case, context, {"Nx": 4}, {"maps": "normal"}, {"case": "folders"}, {"mask": 1},
+                {"MB": case.multiband}, args, baseline,
+            )
+            self.assertEqual(tag, "l1c0p5_crop0p8")
+            self.assertEqual(reports, [{"fista": {"converged": True}}])
+            loader, arguments = calls[-1]
+            self.assertIn(loader_name, loader.__qualname__)
+            self.assertEqual(arguments[0], "scan")
+            self.assertIs(arguments[9], args)
+            self.assertIs(arguments[10], baseline)
+            self.assertIs(up.load_group_data, measured)
 
 
 class TseInputCheckTests(unittest.TestCase):
@@ -946,7 +1070,10 @@ class TsePinnedContractTests(unittest.TestCase):
                 "load_appended_metadata index_appended_stream psf_tag wave_axes "
                 "verify_mb1_calibration_mapping read_records load_group_data "
                 "estimate_acs_maps solver_tag crop_settings reconstruct_groups "
-                "export_volume nifti_affine SOLVER_TAG ARTIFACT_FOLDERS LOGGER"
+                "export_volume nifti_affine SOLVER_TAG ARTIFACT_FOLDERS LOGGER "
+                "reconstruct_l1 estimate_noise_profile group_terms check_l1_support l1_tag "
+                "l1_settings crop_suffix L1_DEFAULT_LEVELS L1_DEFAULT_MAX_ITERATIONS "
+                "L1_DEFAULT_TOLERANCE"
             ).split()
             missing = [name for name in names if not hasattr(up, name)]
             assert not missing, missing
@@ -978,6 +1105,30 @@ class TsePinnedContractTests(unittest.TestCase):
                 and "load_group_data" in function.__code__.co_names
             ]
             assert "group_terms" in users or "reconstruct_groups" in users, users
+            # The L1 solve reaches the data loader through group_terms only.
+            assert parameters(up.reconstruct_l1) == [
+                "scan", "meta", "basis", "calibration_folders", "folders", "encoding",
+                "cal_encoding", "psf_fit", "audit", "args", "baseline", "water_fat"
+            ], parameters(up.reconstruct_l1)
+            for function in (up.reconstruct_l1, up.estimate_noise_profile):
+                assert "group_terms" in function.__code__.co_names, function.__name__
+            assert "load_group_data" in up.group_terms.__code__.co_names
+            from wave_retro_lr.tse import (
+                TSE_DEFAULT_L1_MAX_ITERATIONS, TSE_DEFAULT_L1_TOLERANCE, TSE_DEFAULT_L1_WAVELET_LEVELS
+            )
+            assert (up.L1_DEFAULT_LEVELS, up.L1_DEFAULT_MAX_ITERATIONS, up.L1_DEFAULT_TOLERANCE) == (
+                TSE_DEFAULT_L1_WAVELET_LEVELS, TSE_DEFAULT_L1_MAX_ITERATIONS, TSE_DEFAULT_L1_TOLERANCE
+            )
+            up.check_l1_support({"MB": 1}, {"Nx": 440, "Ny": 440}, 3)
+            up.check_l1_support({"MB": 2}, {"Nx": 440, "Ny": 440}, 3)
+            assert up.l1_tag(0.5, 3, 300, 1e-4) + up.crop_suffix(0.8) == "l1c0p5_crop0p8"
+            # Cropped L1 solutions must stay on the coil-map support (wave-tse 4ec967d).
+            from types import SimpleNamespace
+            settings = up.l1_settings(SimpleNamespace(
+                l1_threshold_multiple=0.5, l1_wavelet_levels=3, l1_max_iterations=300,
+                l1_tolerance=1e-4, espirit_crop=0.8
+            ))
+            assert "support" in settings, settings
             assert up.SOLVER_TAG == "lambda0"
             assert up.solver_tag(0.0) == "lambda0" and up.solver_tag(0.8) == "lambda0_crop0p8"
             assert tuple(up.ARTIFACT_FOLDERS) == (
@@ -1154,6 +1305,30 @@ class TseSampleCommandTests(unittest.TestCase):
         self.assertEqual(case[case.index("--lr-pe-resolution-mm") + 1], "1.5")
         self.assertEqual(case[case.index("--device") + 1], "cuda")
 
+    def test_retro_launcher_passes_the_l1_options_to_the_check_and_every_case(self) -> None:
+        """Forward the L1 options unchanged; omit them when none is given.
+
+        Returns:
+            None.
+        """
+
+        l1 = ["--l1-threshold-multiple", "0.5", "--l1-max-iterations", "600"]
+        calls = self._run_with_recording_python(
+            "sample_tse_retro_lr_recon.sh",
+            ["scan.dat", "out", "scan.seq", *l1],
+            cases="native:3 native:5",
+        )
+        self.assertEqual(len(calls), 4)
+        self.assertEqual(calls[0][-len(l1):], l1)
+        self.assertFalse(any(item.startswith("--l1") for item in calls[1]))
+        for call in calls[2:]:
+            self.assertEqual(call[call.index("--l1-threshold-multiple") + 1], "0.5")
+            self.assertEqual(call[call.index("--l1-max-iterations") + 1], "600")
+        plain = self._run_with_recording_python(
+            "sample_tse_retro_lr_recon.sh", ["scan.dat", "out", "scan.seq"], cases="native:3"
+        )
+        self.assertFalse(any(item.startswith("--l1") for call in plain for item in call))
+
     def test_retro_launcher_stops_without_resolved_cases(self) -> None:
         """Stop before the calibration when the input check resolves no case.
 
@@ -1189,6 +1364,7 @@ class TseLauncherInterfaceTests(unittest.TestCase):
             ("sample_tse_retro_lr_recon.sh", ["a.dat", "out", "a.seq", "--case", "native:1"]),
             ("sample_tse_retro_lr_recon.sh", ["a.dat", "out", "a.seq", "--case", "native:02"]),
             ("sample_tse_retro_lr_recon.sh", ["a.dat", "out", "a.seq", "--case", "synthetic:2"]),
+            ("sample_tse_retro_lr_recon.sh", ["a.dat", "out", "a.seq", "--l1-threshold-multiple"]),
             ("sample_tse_retro_lr_recon.sh", ["a.dat", "out"]),
             ("sample_tse_nifti_collection.sh", []),
         ):
@@ -1222,6 +1398,11 @@ class TseLauncherInterfaceTests(unittest.TestCase):
         self.assertEqual((arguments.output_root, arguments.case), (Path("out"), ["native:3"]))
         with self.assertRaisesRegex(ValueError, "--case needs --retro"):
             module.main(["a.dat", "a.seq", "--case", "native:3"])
+        # L1 options of the retrospective cases are checked before the pinned audit runs.
+        with self.assertRaisesRegex(ValueError, "--l1-threshold-multiple needs --retro"):
+            module.main(["a.dat", "a.seq", "--l1-threshold-multiple", "0.5"])
+        with self.assertRaisesRegex(ValueError, "--l1-tolerance must lie"):
+            module.main(["a.dat", "a.seq", "--retro", "--l1-threshold-multiple", "0.5", "--l1-tolerance", "2"])
 
     def test_public_tse_files_hold_no_absolute_path(self) -> None:
         """Keep machine-specific locations out of the tracked Wave-TSE files.
