@@ -85,6 +85,12 @@ lambda-0 CG-SENSE (optionally also L1-wavelet FISTA) below
 `OUTPUT_ROOT/vcc24/{normal,retro}`. It has no
 reconstruction profiles: every completed solution of the pinned implementation
 is one collection branch named by its file tag (`lambda0_crop0p8` by default).
+The Wavelet-only and FISTA-only defaults above do not apply to TSE: its normal
+and retrospective reconstructions are both unregularized lambda-0 CG-SENSE by
+default, the counterpart of the MPRAGE/GRE `fista_r0` control (FISTA with
+lambda 0). The optional TSE L1 solve (`--l1-threshold-multiple`, below) is
+L1-wavelet regularized, the counterpart of the MPRAGE/GRE Wavelet branch;
+FISTA is only the algorithm that solves it.
 ROVir, N4, the prewhitening switch, custom CSM and the metal mode do not apply
 to TSE; noise whitening is always part of the pinned TSE calibration.
 
